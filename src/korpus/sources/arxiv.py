@@ -21,7 +21,7 @@ from korpus.http import HttpClient, RateLimiter
 from korpus.models import ScientificPaperDocument
 from korpus.pagination import paginate_offset
 from korpus.registry import register_source
-from korpus.text import TextContent, format_text
+from korpus.text import TextContent, filter_documents_by_search, format_text
 
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
 DEFAULT_MIN_REQUEST_INTERVAL = 3.0
@@ -36,6 +36,7 @@ VALID_SORT_ORDER = frozenset({"ascending", "descending"})
 _ARXIV_PREFIX_RE = re.compile(
     r"\b(?:all|ti|au|abs|co|jr|cat|rn|id|submittedDate|lastUpdatedDate):"
 )
+_ARXIV_OPERATOR_RE = re.compile(r"\b(?:OR|ANDNOT)\b")
 _PARAGRAPH_SPLIT_RE = re.compile(r"\n\s*\n")
 
 TextMode = Literal["abstract", "pdf"]
@@ -53,6 +54,7 @@ class _ArxivEntry:
     url: str | None
     pdf_url: str | None
     doi: str | None
+    authors: tuple[str, ...]
     abstract: str | None
     extra: dict[str, Any]
 
@@ -206,7 +208,7 @@ def _parse_entry(
         if (name := _normalize_whitespace(_element_text(author_el, atom_ns, "name")))
     ]
     if authors:
-        extra["authors"] = authors
+        extra["authors"] = list(authors)
 
     categories = [
         term
@@ -243,6 +245,7 @@ def _parse_entry(
         url=url,
         pdf_url=pdf_url,
         doi=doi,
+        authors=tuple(authors),
         abstract=abstract,
         extra=extra,
     )
@@ -294,13 +297,79 @@ def _resolve_pdf_extractor(pdf_extractor: PdfExtractor | None) -> PdfExtractor:
     return _extract_with_pypdf
 
 
-def _format_search_query(query: str) -> str:
+def _clean_text_param(value: object, *, name: str) -> str | None:
+    """Validate an optional non-blank string query or search parameter."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a str or None, got {type(value).__name__!r}.")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{name} must not be blank when provided.")
+    return cleaned
+
+
+def _format_search_query(query: str, *, param_name: str = "query") -> str:
     stripped = query.strip()
     if not stripped:
-        raise ValueError("query must not be blank when provided.")
+        raise ValueError(f"{param_name} must not be blank when provided.")
     if _ARXIV_PREFIX_RE.search(stripped):
         return stripped
     return f"all:{stripped}"
+
+
+def _has_outer_parens(expr: str) -> bool:
+    if not (expr.startswith("(") and expr.endswith(")")):
+        return False
+    depth = 0
+    for idx, ch in enumerate(expr):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0 and idx < len(expr) - 1:
+                return False
+    return depth == 0
+
+
+def _wrap_arxiv_clause(clause: str) -> str:
+    if _ARXIV_OPERATOR_RE.search(clause) and not _has_outer_parens(clause):
+        return f"({clause})"
+    return clause
+
+
+def _build_search_query(
+    *,
+    query: str | None,
+    default_query: str,
+    id_list: str | None,
+    search: str | None,
+    since_date: dt.date | None,
+) -> tuple[str | None, str | None]:
+    """Resolve native ``search_query`` or client-side ``search`` fallback.
+
+    Returns ``(search_query, client_search)``. When ``id_list`` is supplied
+    without ``query``, arXiv performs an ``id_list``-only lookup without
+    ``search_query``, so ``search`` falls back to client-side filtering.
+    """
+    if id_list is not None and query is None:
+        return None, search
+
+    clauses: list[str] = []
+    if query is not None:
+        clauses.append(_format_search_query(query, param_name="query"))
+    elif search is None or default_query != "all:*":
+        clauses.append(_format_search_query(default_query, param_name="default_query"))
+
+    if search is not None:
+        clauses.append(_format_search_query(search, param_name="search"))
+
+    if since_date is not None:
+        clauses.append(f"submittedDate:[{since_date:%Y%m%d}0000 TO 999912312359]")
+
+    if len(clauses) == 1:
+        return clauses[0], None
+    return " AND ".join(_wrap_arxiv_clause(clause) for clause in clauses), None
 
 
 def _format_id_list(id_list: str | Sequence[str]) -> str:
@@ -425,7 +494,11 @@ class ArxivSource(DataSource):
         query: str | None = None,
         *,
         paged: bool = False,
+        since: str | dt.date | None = None,
+        language: str | None = None,
         limit: int | None = None,
+        search: str | None = None,
+        include_authors: bool = False,
         **kwargs: Any,
     ) -> Iterator[ScientificPaperDocument]:
         """Stream arXiv papers matching ``query`` lazily as an iterator.
@@ -435,11 +508,28 @@ class ArxivSource(DataSource):
                 prefix (such as ``"transformers"``) are prefixed with ``all:``.
                 Structured queries (e.g. ``"cat:cs.CL AND ti:attention"``) are
                 passed verbatim. Defaults to ``self.default_query`` unless
-                ``id_list`` is supplied.
+                ``id_list`` or ``search`` is supplied.
             paged: When ``False`` (default), populate ``body`` and leave
                 ``pages=None``. When ``True``, populate ``pages`` as
                 ``list[str]`` and leave ``body=None``.
-            limit: Maximum number of papers to yield, or ``None`` for all pages.
+            since: Optional inclusive lower-bound submission date in
+                ``YYYY-MM-DD`` ISO format (or a :class:`datetime.date`). When
+                querying via ``search_query``, appends
+                ``submittedDate:[YYYYMMDD0000 TO 999912312359]``. In
+                ``id_list``-only mode (where ``search_query`` is not used),
+                validates ``since`` and returns an empty iterator.
+            language: Optional ISO language code (e.g. ``"en"``). Validated
+                and ignored because arXiv provides no language filter.
+            limit: Maximum number of papers to yield (after any client-side
+                filtering), or ``None`` for all pages. ``0`` yields no papers
+                without making HTTP requests.
+            search: Optional search query string (e.g. ``"thalamus memory"``).
+                Integrated into ``search_query`` when querying natively, or
+                applied via client-side case-insensitive ``re.search`` over
+                ``body``/``pages`` for ``id_list``-only lookups.
+            include_authors: When ``True``, populate ``Document.authors`` from
+                Atom ``<author><name>`` elements (or ``[]`` if absent); when
+                ``False`` (default), leave ``Document.authors`` as ``[]``.
             **kwargs: Optional per-call overrides:
                 ``id_list`` (``str | Sequence[str]``), ``start`` (``int``),
                 ``page_size`` (``int``), ``sort_by`` (``str``),
@@ -449,6 +539,11 @@ class ArxivSource(DataSource):
                 ``join_separator`` (``str``).
         """
         self.validate_limit(limit)
+        since_date = self.parse_since(since)
+        self.normalize_language(language)
+
+        cleaned_query = _clean_text_param(query, name="query")
+        cleaned_search = _clean_text_param(search, name="search")
 
         start_offset = int(kwargs.pop("start", 0))
         if start_offset < 0:
@@ -481,13 +576,26 @@ class ArxivSource(DataSource):
             unknown = ", ".join(sorted(kwargs))
             raise TypeError(f"Unexpected keyword argument(s) for ArxivSource.stream(): {unknown}")
 
-        search_query: str | None = None
-        if query is not None:
-            search_query = _format_search_query(query)
-        elif id_list is None:
-            search_query = _format_search_query(self.default_query)
+        search_query, client_search = _build_search_query(
+            query=cleaned_query,
+            default_query=self.default_query,
+            id_list=id_list,
+            search=cleaned_search,
+            since_date=since_date,
+        )
 
-        return self._iter_documents(
+        # id_list-only lookups cannot filter by submittedDate upstream.
+        if search_query is None and since_date is not None:
+            if client_search is not None:
+                return filter_documents_by_search(
+                    self.empty_stream(),
+                    client_search,
+                    limit=limit,
+                )
+            return self.empty_stream()
+
+        upstream_limit = None if client_search is not None else limit
+        documents = self._iter_documents(
             search_query=search_query,
             id_list=id_list,
             start_offset=start_offset,
@@ -495,7 +603,8 @@ class ArxivSource(DataSource):
             sort_by=sort_by,
             sort_order=sort_order,
             paged=paged,
-            limit=limit,
+            limit=upstream_limit,
+            include_authors=include_authors,
             text_mode=text_mode,
             pdf_extractor=pdf_extractor,
             fallback_to_abstract=fallback_to_abstract,
@@ -503,6 +612,9 @@ class ArxivSource(DataSource):
             page_separator=page_separator,
             join_separator=join_separator,
         )
+        if client_search is not None:
+            return filter_documents_by_search(documents, client_search, limit=limit)
+        return documents
 
     def _iter_documents(
         self,
@@ -515,6 +627,7 @@ class ArxivSource(DataSource):
         sort_order: str | None,
         paged: bool,
         limit: int | None,
+        include_authors: bool,
         text_mode: TextMode,
         pdf_extractor: PdfExtractor | None,
         fallback_to_abstract: bool,
@@ -582,6 +695,7 @@ class ArxivSource(DataSource):
                 date=entry.date,
                 url=entry.url,
                 source_id=entry.source_id,
+                authors=list(entry.authors) if include_authors else [],
                 doi=entry.doi,
                 extra=extra,
                 **text_content.as_dict(),

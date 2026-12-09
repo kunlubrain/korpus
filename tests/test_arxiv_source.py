@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import inspect
 from typing import Any
 
 import httpx
@@ -518,7 +519,263 @@ def test_arxiv_error_handling_and_parameter_validation(monkeypatch: pytest.Monke
             source.stream(start=-1)
         with pytest.raises(ValueError, match="blank"):
             source.stream("   ")
+        with pytest.raises(TypeError, match="query must be"):
+            source.stream(123)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="blank"):
+            source.stream(search="   ")
+        with pytest.raises(TypeError, match="search must be"):
+            source.stream(search=123)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="Invalid search regex pattern"):
+            source.stream(id_list=["2401.00001"], search="[unclosed")
+        with pytest.raises(ValueError, match="YYYY-MM-DD"):
+            source.stream(since="2024/01/01")
+        with pytest.raises(ValueError, match="blank"):
+            source.stream(since="   ")
+        with pytest.raises(ValueError, match="Invalid since date"):
+            source.stream(since="2023-02-29")
+        with pytest.raises(TypeError, match="since must be"):
+            source.stream(since=20240101)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="blank"):
+            source.stream(language="   ")
+        with pytest.raises(TypeError, match="language must be"):
+            source.stream(language=123)  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="id_list"):
             source.stream(id_list=[])
         with pytest.raises(TypeError, match="Unexpected keyword"):
             source.stream(unknown_option=True)
+
+
+def test_arxiv_unified_since_language_and_native_search_queries() -> None:
+    """since, language, and search map cleanly to arXiv search_query and API params."""
+    params = inspect.signature(ArxivSource.stream).parameters
+    assert "since" in params and params["since"].default is None
+    assert "language" in params and params["language"].default is None
+    assert "limit" in params and params["limit"].default is None
+    assert "search" in params and params["search"].default is None
+    assert "include_authors" in params and params["include_authors"].default is False
+
+    requests_log: list[httpx.Request] = []
+    transport = _build_paginated_transport(requests_log, pages={0: FEED_EMPTY})
+
+    with ArxivSource(transport=transport, min_request_interval=0.0) as source:
+        # 1. since with default_query="all:*"
+        list(source.stream(since="2024-03-15"))
+        # 2. since as datetime.date with plain query
+        list(source.stream("transformers", since=dt.date(2024, 1, 10)))
+        # 3. compound OR query wrapped safely when combined with since
+        list(source.stream("cat:cs.CL OR cat:cs.LG", since=" 2024-05-01 "))
+        # 4. search alone replaces wildcard default_query="all:*"
+        list(source.stream(search="  thalamus memory  "))
+        # 5. query + search + since combined
+        list(source.stream("cat:cs.NC", search="thalamus memory", since="2024-02-01"))
+        # 6. id_list + query + since + search still uses native search_query
+        list(
+            source.stream(
+                "cat:cs.CL",
+                id_list=["2401.00001"],
+                search="thalamus memory",
+                since="2024-01-01",
+            )
+        )
+
+    assert (
+        requests_log[0].url.params["search_query"]
+        == "all:* AND submittedDate:[202403150000 TO 999912312359]"
+    )
+    assert (
+        requests_log[1].url.params["search_query"]
+        == "all:transformers AND submittedDate:[202401100000 TO 999912312359]"
+    )
+    assert (
+        requests_log[2].url.params["search_query"]
+        == "(cat:cs.CL OR cat:cs.LG) AND submittedDate:[202405010000 TO 999912312359]"
+    )
+    assert requests_log[3].url.params["search_query"] == "all:thalamus memory"
+    assert (
+        requests_log[4].url.params["search_query"]
+        == "cat:cs.NC AND all:thalamus memory AND submittedDate:[202402010000 TO 999912312359]"
+    )
+    assert (
+        requests_log[5].url.params["search_query"]
+        == "cat:cs.CL AND all:thalamus memory AND submittedDate:[202401010000 TO 999912312359]"
+    )
+    assert requests_log[5].url.params["id_list"] == "2401.00001"
+
+    # Non-wildcard default_query is preserved when combined with search.
+    custom_log: list[httpx.Request] = []
+    custom_transport = _build_paginated_transport(custom_log, pages={0: FEED_EMPTY})
+    with ArxivSource(
+        transport=custom_transport,
+        min_request_interval=0.0,
+        default_query="cat:q-bio.NC",
+    ) as custom_source:
+        list(custom_source.stream(search="thalamus memory"))
+    assert custom_log[0].url.params["search_query"] == "cat:q-bio.NC AND all:thalamus memory"
+
+    # language is accepted and ignored, returning all matching documents.
+    lang_log: list[httpx.Request] = []
+    lang_transport = _build_paginated_transport(lang_log)
+    with ArxivSource(transport=lang_transport, min_request_interval=0.0, page_size=2) as source:
+        all_docs = list(source.stream("transformers"))
+        lang_docs = list(source.stream("transformers", language="en"))
+        lang_docs_fr = list(source.stream("transformers", language=" FR "))
+
+    assert [d.id for d in lang_docs] == [d.id for d in all_docs]
+    assert [d.id for d in lang_docs_fr] == [d.id for d in all_docs]
+    assert "language" not in lang_log[3].url.params
+    assert lang_log[3].url.params["search_query"] == "all:transformers"
+
+
+def test_arxiv_id_list_since_empty_fallback_and_client_search_with_limit() -> None:
+    """id_list-only lookups return empty on since and filter client-side on search."""
+    id_page_1 = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom"
+          xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">
+      <opensearch:totalResults>5</opensearch:totalResults>
+      <opensearch:startIndex>0</opensearch:startIndex>
+      <opensearch:itemsPerPage>2</opensearch:itemsPerPage>
+      <entry>
+        <id>http://arxiv.org/abs/2401.00001v1</id>
+        <title>Unrelated Title</title>
+        <summary>Baseline vision transformer study.</summary>
+      </entry>
+      <entry>
+        <id>http://arxiv.org/abs/2401.00002v1</id>
+        <title>Thalamus Memory in Title Only</title>
+        <summary>   </summary>
+      </entry>
+    </feed>"""
+    id_page_2 = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom"
+          xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">
+      <opensearch:totalResults>5</opensearch:totalResults>
+      <opensearch:startIndex>2</opensearch:startIndex>
+      <opensearch:itemsPerPage>2</opensearch:itemsPerPage>
+      <entry>
+        <id>http://arxiv.org/abs/2401.00003v1</id>
+        <title>Paper Three</title>
+        <summary>Circuits linking THALAMUS Memory pathways.</summary>
+      </entry>
+      <entry>
+        <id>http://arxiv.org/abs/2401.00004v1</id>
+        <title>Paper Four</title>
+        <summary>Another thalamus memory abstract.</summary>
+      </entry>
+    </feed>"""
+    id_page_3 = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom"
+          xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">
+      <opensearch:totalResults>5</opensearch:totalResults>
+      <opensearch:startIndex>4</opensearch:startIndex>
+      <opensearch:itemsPerPage>1</opensearch:itemsPerPage>
+      <entry>
+        <id>http://arxiv.org/abs/2401.00005v1</id>
+        <title>Paper Five</title>
+        <summary>Final THALAMUS Memory result.</summary>
+      </entry>
+    </feed>"""
+
+    requests_log: list[httpx.Request] = []
+    transport = _build_paginated_transport(
+        requests_log,
+        pages={0: id_page_1, 2: id_page_2, 4: id_page_3},
+    )
+    ids = ["2401.00001v1", "2401.00002v1", "2401.00003v1", "2401.00004v1", "2401.00005v1"]
+
+    with ArxivSource(transport=transport, min_request_interval=0.0, page_size=2) as source:
+        # 1. id_list-only + since cannot filter upstream -> empty iterator, 0 HTTP calls.
+        assert list(source.stream(id_list=ids, since="2024-01-01")) == []
+        assert list(source.stream(id_list=ids, since="2024-01-01", search="thalamus")) == []
+        assert len(requests_log) == 0
+
+        # 2. id_list + search + limit=0 -> 0 HTTP calls.
+        assert list(source.stream(id_list=ids, search="thalamus memory", limit=0)) == []
+        assert len(requests_log) == 0
+
+        # 3. id_list + search + limit=1 applies limit AFTER filtering (fetches pages 1 & 2, stops).
+        limited = list(source.stream(id_list=ids, search="thalamus memory", limit=1))
+        assert [doc.source_id for doc in limited] == ["2401.00003v1"]
+        assert [(r.url.params["start"], r.url.params["max_results"]) for r in requests_log] == [
+            ("0", "2"),
+            ("2", "2"),
+        ]
+        assert all("search_query" not in r.url.params for r in requests_log)
+
+        # 4. id_list + search + paged=True + limit=None streams all matches across pages.
+        requests_log.clear()
+        all_paged = list(source.stream(id_list=ids, search="thalamus memory", paged=True))
+        assert [doc.source_id for doc in all_paged] == [
+            "2401.00003v1",
+            "2401.00004v1",
+            "2401.00005v1",
+        ]
+        assert all(doc.body is None and doc.pages is not None for doc in all_paged)
+        assert len(requests_log) == 3
+
+
+def test_arxiv_include_authors_controls_document_authors_population() -> None:
+    """include_authors=False leaves doc.authors=[], while True extracts Atom authors."""
+    page_with_edge_authors = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <entry>
+        <id>http://arxiv.org/abs/2401.00099v1</id>
+        <title>Paper Without Valid Authors</title>
+        <author><name>   </name></author>
+        <author></author>
+      </entry>
+    </feed>"""
+
+    transport = _build_paginated_transport()
+    edge_transport = _build_paginated_transport(pages={0: page_with_edge_authors})
+
+    with ArxivSource(transport=transport, min_request_interval=0.0, page_size=2) as source:
+        docs_default = list(source.stream("transformers"))
+        docs_without_authors = list(source.stream("transformers", include_authors=False))
+        docs_with_authors = list(source.stream("transformers", include_authors=True))
+
+    assert len(docs_default) == 5
+    assert all(doc.authors == [] for doc in docs_default)
+    assert all(doc.authors == [] for doc in docs_without_authors)
+
+    assert docs_with_authors[0].authors == ["Alice Researcher", "Bob Scientist"]
+    assert docs_with_authors[1].authors == ["Carol Theorist"]
+    assert docs_with_authors[2].authors == []
+    assert docs_with_authors[3].authors == []
+    assert docs_with_authors[4].authors == []
+
+    # Mutating doc.authors does not mutate doc.extra["authors"].
+    docs_with_authors[0].authors.append("Mutated Author")
+    assert docs_with_authors[0].extra["authors"] == ["Alice Researcher", "Bob Scientist"]
+
+    with ArxivSource(transport=edge_transport, min_request_interval=0.0) as edge_source:
+        edge_docs = list(edge_source.stream(include_authors=True))
+    assert edge_docs[0].authors == []
+
+
+def test_arxiv_top_level_korpus_stream_forwards_all_unified_parameters() -> None:
+    """korpus.stream('arxiv', ...) forwards since, language, limit, search, include_authors."""
+    requests_log: list[httpx.Request] = []
+    transport = _build_paginated_transport(requests_log)
+
+    docs = list(
+        korpus.stream(
+            "arxiv",
+            "cat:cs.CL",
+            since="2024-01-01",
+            language="en",
+            limit=2,
+            search="thalamus memory",
+            include_authors=True,
+            source_kwargs={"transport": transport, "min_request_interval": 0.0, "page_size": 5},
+        )
+    )
+
+    assert len(docs) == 2
+    assert docs[0].authors == ["Alice Researcher", "Bob Scientist"]
+    assert docs[1].authors == ["Carol Theorist"]
+    assert len(requests_log) == 1
+    assert (
+        requests_log[0].url.params["search_query"]
+        == "cat:cs.CL AND all:thalamus memory AND submittedDate:[202401010000 TO 999912312359]"
+    )
+    assert requests_log[0].url.params["max_results"] == "2"
