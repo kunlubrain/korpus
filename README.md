@@ -25,17 +25,51 @@ import korpus
 
 # List built-in and custom registered sources
 print(korpus.list_sources())  # ['arxiv', 'openalex']
+
+# Stream using the unified parameters across any registered source
+for doc in korpus.stream(
+    "openalex",
+    since="2024-01-01",
+    language="en",
+    search="thalamus memory",
+    limit=10,
+    include_authors=True,
+    source_kwargs={"mailto": "you@example.org"},
+):
+    print(doc.id, doc.title, doc.authors)
 ```
+
+### Common Stream Parameters
+
+Every `DataSource.stream(...)` and `korpus.stream(...)` call accepts the same core keyword options:
+
+| Parameter | Type | Default | Semantics & Fallback Behavior |
+| --- | --- | --- | --- |
+| `paged` | `bool` | `False` | `False` populates `doc.body` (`pages=None`); `True` populates `doc.pages` (`body=None`). |
+| `since` | `str \| datetime.date \| None` | `None` | Inclusive lower-bound `YYYY-MM-DD` date. Sources without date filtering validate `since` and return an empty stream (`[]`). |
+| `language` | `str \| None` | `None` | ISO language code (e.g. `"en"`, normalized to lowercase). Filters natively where supported (`openalex`), or is validated and ignored (returning all documents) where unsupported (`arxiv`). |
+| `limit` | `int \| None` | `None` | Maximum number of documents to yield (after any client-side filtering). `None` yields all available documents; `0` yields nothing without fetching upstream records. |
+| `search` | `str \| None` | `None` | Search query string (e.g. `"thalamus memory"`). Uses native source search when available, or falls back to case-insensitive `re.search` over `body` (`paged=False`) and `pages` (`paged=True`). |
+| `include_authors` | `bool` | `False` | When `False`, leaves `doc.authors == []`. When `True`, populates `doc.authors` if available from the source, or leaves `[]` when unavailable. |
 
 ### Streaming arXiv (`paged=False` and `paged=True`)
 
 By default (`paged=False`), documents populate `body` as a single string and leave `pages=None`:
 
 ```python
+import datetime as dt
 import korpus
 
-for doc in korpus.stream("arxiv", "attention", limit=5):
-    print(doc.id, doc.title)
+for doc in korpus.stream(
+    "arxiv",
+    "cat:cs.CL",
+    since=dt.date(2024, 1, 1),
+    search="attention",
+    language="en",        # validated and ignored (arXiv has no language filter)
+    limit=5,
+    include_authors=True,
+):
+    print(doc.id, doc.title, doc.authors)
     print(doc.source_id, doc.doi)
     print(doc.body)   # str | None
     assert doc.pages is None
@@ -54,13 +88,32 @@ You can also pass arXiv-specific query options (`sort_by`, `sort_order`, `id_lis
 
 ```python
 with korpus.get_source("arxiv", page_size=50) as arxiv:
-    for doc in arxiv.stream("ti:transformers", sort_by="submittedDate", limit=10):
-        print(doc.id, doc.extra.get("authors"))
+    # Native search + since filtering via search_query
+    for doc in arxiv.stream(
+        "ti:transformers",
+        since="2024-06-01",
+        sort_by="submittedDate",
+        include_authors=True,
+        limit=10,
+    ):
+        print(doc.id, doc.authors)
+
+    # id_list-only lookup: search falls back to client-side case-insensitive re.search
+    # over body (paged=False) or pages (paged=True), while since yields []
+    for doc in arxiv.stream(
+        id_list=["2401.00001v1", "2401.00002v1"],
+        paged=True,
+        search=r"thalamus\s+memory",
+        limit=1,
+    ):
+        print(doc.id, doc.pages)
 ```
 
 ### Streaming OpenAlex (`paged=False` and `paged=True`)
 
 Pass source constructor options (such as `mailto` for OpenAlex's polite pool or `api_key`) via `source_kwargs` in `korpus.stream(...)`, or instantiate the source via `korpus.get_source(...)`:
+
+> **Note:** On OpenAlex, `query` and `search` both map to OpenAlex's native `search` parameter and are mutually exclusive (providing both raises `ValueError`). `since` appends `from_publication_date:<YYYY-MM-DD>` and `language` appends `language:<code>` to OpenAlex's `filter` parameter.
 
 ```python
 import korpus
@@ -68,19 +121,29 @@ import korpus
 # Unpaged mode (paged=False, default): doc.body is populated, doc.pages is None
 for doc in korpus.stream(
     "openalex",
-    "large language models",
+    since="2024-01-01",
+    language="en",
+    search="large language models",
     limit=5,
+    include_authors=True,
     source_kwargs={"mailto": "you@example.org"},
-    filter="publication_year:2024",
+    filter="is_oa:true",
     sort="cited_by_count:desc",
 ):
-    print(doc.id, doc.title, doc.doi)
+    print(doc.id, doc.title, doc.authors, doc.doi)
     print(doc.body)
 
 # Paged mode (paged=True): doc.pages is populated, doc.body is None
 with korpus.get_source("openalex", mailto="you@example.org") as openalex:
-    for doc in openalex.stream("corpus linguistics", paged=True, limit=5):
-        print(doc.id, doc.pages)
+    for doc in openalex.stream(
+        "corpus linguistics",
+        paged=True,
+        since="2024-01-01",
+        language="en",
+        limit=5,
+        include_authors=True,
+    ):
+        print(doc.id, doc.authors, doc.pages)
 ```
 
 ## Document Schema Reference
@@ -98,6 +161,7 @@ All sources yield Pydantic v2 `korpus.Document` instances (or domain-specific su
 | `pages` | `list[str] \| None` | `None` | Text split into page strings when `paged=True`. |
 | `url` | `str \| None` | `None` | Canonical web URL for the document, if available. |
 | `source_id` | `str \| None` | `None` | Native identifier in the upstream source (e.g. `"2401.00001v1"` or `"W2741809807"`). |
+| `authors` | `list[str]` | `[]` | Author names when `include_authors=True` and available from the source; otherwise `[]`. |
 | `extra` | `dict[str, Any]` | `{}` | Arbitrary source-specific metadata (e.g. `authors`, `categories`, `pdf_url`, `cited_by_count`, `venue`). |
 
 ### Mutual Exclusivity of `body` and `pages`
@@ -124,8 +188,14 @@ Custom sources can either yield `Document` directly with metadata in `extra` or 
 To add a new heterogeneous data source (such as `"news"` or `"patent"`):
 
 1. **(Optional)** Subclass `korpus.Document` to add typed domain fields.
-2. Subclass `korpus.DataSource` and implement `stream(self, query=None, *, paged=False, limit=None, **kwargs)`.
-3. Call `self.validate_limit(limit)` and use `korpus.format_text(..., paged=paged)` so `paged=False` and `paged=True` behave identically to built-in sources.
+2. Subclass `korpus.DataSource` and implement `stream(self, query=None, *, paged=False, since=None, language=None, limit=None, search=None, include_authors=False, **kwargs)`.
+3. Use `DataSource` and text helpers so behavior matches built-in sources:
+   - `self.validate_limit(limit)` to enforce non-negative limits.
+   - `self.parse_since(since)` to validate/parse `YYYY-MM-DD` dates (and return `self.empty_stream()` when a date filter is unsupported).
+   - `self.normalize_language(language)` to validate/normalize language codes (filter when supported, or ignore when unsupported).
+   - `korpus.format_text(..., paged=paged)` so `paged=False` and `paged=True` remain consistent.
+   - `korpus.filter_documents_by_search(docs, search, limit=limit)` for case-insensitive `re.search` over `body`/`pages` when native search is unavailable.
+   - Populate `authors=...` only when `include_authors=True` (otherwise `[]`).
 4. Register the source with `@korpus.register_source("<name>")` (or `korpus.register_source("<name>", MySource)`).
 
 ```python
@@ -155,7 +225,9 @@ class NewsSource(korpus.DataSource):
                 "id": "news-1",
                 "title": "Open Corpora Standards Published",
                 "date": dt.date(2026, 1, 10),
-                "pages": ["Lead paragraph.", "Second paragraph."],
+                "language": "en",
+                "authors": ["Alice Reporter"],
+                "pages": ["Lead paragraph.", "Second paragraph on thalamus memory."],
                 "url": "https://news.example.org/news-1",
             },
         ]
@@ -165,30 +237,40 @@ class NewsSource(korpus.DataSource):
         query: str | None = None,
         *,
         paged: bool = False,
+        since: str | dt.date | None = None,
+        language: str | None = None,
         limit: int | None = None,
+        search: str | None = None,
+        include_authors: bool = False,
         **kwargs: Any,
     ) -> Iterator[NewsDocument]:
         self.validate_limit(limit)
-        if limit == 0:
-            return
+        since_date = self.parse_since(since)
+        normalized_language = self.normalize_language(language)
 
-        yielded = 0
-        for item in self._articles:
-            if query and query.lower() not in item["title"].lower():
-                continue
-            text = korpus.format_text(pages=item["pages"], paged=paged)
-            yield NewsDocument(
-                id=f"news:{item['id']}",
-                source_id=item["id"],
-                title=item["title"],
-                date=item["date"],
-                url=item["url"],
-                outlet=self.outlet,
-                **text.as_dict(),
-            )
-            yielded += 1
-            if limit is not None and yielded >= limit:
+        def _iter_matching() -> Iterator[NewsDocument]:
+            if limit == 0:
                 return
+            for item in self._articles:
+                if query and query.lower() not in item["title"].lower():
+                    continue
+                if since_date is not None and item["date"] < since_date:
+                    continue
+                if normalized_language is not None and item["language"] != normalized_language:
+                    continue
+                text = korpus.format_text(pages=item["pages"], paged=paged)
+                yield NewsDocument(
+                    id=f"news:{item['id']}",
+                    source_id=item["id"],
+                    title=item["title"],
+                    date=item["date"],
+                    url=item["url"],
+                    authors=list(item["authors"]) if include_authors else [],
+                    outlet=self.outlet,
+                    **text.as_dict(),
+                )
+
+        return korpus.filter_documents_by_search(_iter_matching(), search, limit=limit)
 ```
 
 Once registered, the custom source works seamlessly through the exact same top-level API:
@@ -196,8 +278,17 @@ Once registered, the custom source works seamlessly through the exact same top-l
 ```python
 print(korpus.list_sources())  # ['arxiv', 'news', 'openalex']
 
-for article in korpus.stream("news", paged=True, source_kwargs={"outlet": "Global Gazette"}):
-    print(article.id, article.outlet, article.pages)
+for article in korpus.stream(
+    "news",
+    paged=True,
+    since="2026-01-01",
+    language="en",
+    search="thalamus memory",
+    limit=5,
+    include_authors=True,
+    source_kwargs={"outlet": "Global Gazette"},
+):
+    print(article.id, article.outlet, article.authors, article.pages)
 ```
 
 For isolated environments where you do not want to modify the global registry, instantiate `korpus.SourceRegistry()` directly and pass `registry=...` to `korpus.stream(...)`.

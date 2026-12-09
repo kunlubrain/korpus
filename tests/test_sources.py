@@ -14,6 +14,8 @@ from korpus import (
     SourceRegistry,
     UnknownSourceError,
     default_registry,
+    filter_documents_by_search,
+    format_text,
     get_source,
     list_sources,
     register_source,
@@ -40,7 +42,7 @@ class PatentDocument(Document):
 
 
 class MockNewsSource(DataSource):
-    """Mock heterogeneous news source supporting query, paged, limit, and config."""
+    """Mock heterogeneous news source supporting all unified stream parameters."""
 
     name = "news"
 
@@ -51,6 +53,8 @@ class MockNewsSource(DataSource):
                 "id": "news-1",
                 "title": "AI Standards Released",
                 "date": dt.date(2026, 1, 10),
+                "language": "en",
+                "authors": ["Alice Reporter"],
                 "pages": ["AI Standards paragraph one.", "AI Standards paragraph two."],
                 "url": "https://news.example.org/1",
                 "topic": "tech",
@@ -59,6 +63,8 @@ class MockNewsSource(DataSource):
                 "id": "news-2",
                 "title": "Climate Summit Report",
                 "date": dt.date(2026, 1, 11),
+                "language": "fr",
+                "authors": ["Bob Correspondent", "Carol Editor"],
                 "pages": ["Climate Summit summary page."],
                 "url": "https://news.example.org/2",
                 "topic": "policy",
@@ -67,6 +73,8 @@ class MockNewsSource(DataSource):
                 "id": "news-3",
                 "title": "Metadata Only Notice",
                 "date": dt.date(2026, 1, 12),
+                "language": "en",
+                "authors": [],
                 "pages": None,
                 "url": "https://news.example.org/3",
                 "topic": "tech",
@@ -78,42 +86,46 @@ class MockNewsSource(DataSource):
         query: str | None = None,
         *,
         paged: bool = False,
+        since: str | dt.date | None = None,
+        language: str | None = None,
         limit: int | None = None,
+        search: str | None = None,
+        include_authors: bool = False,
         **kwargs: Any,
     ) -> Iterator[Document]:
         self.validate_limit(limit)
-        topic = kwargs.get("topic")
-        yielded = 0
+        since_date = self.parse_since(since)
+        normalized_language = self.normalize_language(language)
+        topic = kwargs.pop("topic", None)
+        if kwargs:
+            unknown = ", ".join(sorted(kwargs))
+            raise TypeError(f"Unexpected keyword argument(s): {unknown}")
 
-        for record in self._records:
-            if limit is not None and yielded >= limit:
-                return
-            if query is not None and query.lower() not in record["title"].lower():
-                continue
-            if topic is not None and record["topic"] != topic:
-                continue
+        def _iter_docs() -> Iterator[Document]:
+            for record in self._records:
+                if query is not None and query.lower() not in record["title"].lower():
+                    continue
+                if topic is not None and record["topic"] != topic:
+                    continue
+                if since_date is not None and record["date"] < since_date:
+                    continue
+                if normalized_language is not None and record["language"] != normalized_language:
+                    continue
 
-            raw_pages: list[str] | None = record["pages"]
-            body: str | None = None
-            pages: list[str] | None = None
-            if raw_pages is not None:
-                if paged:
-                    pages = list(raw_pages)
-                else:
-                    body = "\n\n".join(raw_pages)
+                text = format_text(pages=record["pages"], paged=paged)
+                yield NewsDocument(
+                    id=record["id"],
+                    title=record["title"],
+                    date=record["date"],
+                    url=record["url"],
+                    source_id=record["id"],
+                    authors=list(record["authors"]) if include_authors else [],
+                    outlet=self.outlet,
+                    extra={"topic": record["topic"], "language": record["language"]},
+                    **text.as_dict(),
+                )
 
-            yielded += 1
-            yield NewsDocument(
-                id=record["id"],
-                title=record["title"],
-                date=record["date"],
-                body=body,
-                pages=pages,
-                url=record["url"],
-                source_id=record["id"],
-                outlet=self.outlet,
-                extra={"topic": record["topic"]},
-            )
+        return filter_documents_by_search(_iter_docs(), search, limit=limit)
 
 
 def test_top_level_exports_match_canonical_modules() -> None:
@@ -443,10 +455,17 @@ def test_heterogeneous_sources_plug_in_uniformly_via_decorator_and_factory() -> 
             query: str | None = None,
             *,
             paged: bool = False,
+            since: str | dt.date | None = None,
+            language: str | None = None,
             limit: int | None = None,
+            search: str | None = None,
+            include_authors: bool = False,
             **kwargs: Any,
         ) -> Iterator[Document]:
             self.validate_limit(limit)
+            self.normalize_language(language)
+            if self.parse_since(since) is not None:
+                return self.empty_stream()
             claims = ["Claim 1: Apparatus.", "Claim 2: Method."]
             docs = [
                 PatentDocument(
@@ -454,14 +473,16 @@ def test_heterogeneous_sources_plug_in_uniformly_via_decorator_and_factory() -> 
                     title="Quantum Widget",
                     body=None if paged else "\n".join(claims),
                     pages=claims if paged else None,
+                    authors=["Ada Inventor"] if include_authors else [],
                     patent_number=f"{self.jurisdiction}999999B1",
                 )
             ]
-            for idx, doc in enumerate(docs):
-                if limit is not None and idx >= limit:
-                    return
-                if query is None or query.lower() in doc.title.lower():
-                    yield doc
+            matching = (
+                doc
+                for doc in docs
+                if query is None or query.lower() in doc.title.lower()
+            )
+            return filter_documents_by_search(matching, search, limit=limit)
 
     assert registry.list_sources() == ["news", "patent"]
 
@@ -572,3 +593,117 @@ def test_module_level_default_registry_helpers() -> None:
     finally:
         if source_name in default_registry:
             default_registry.unregister_source(source_name)
+
+
+@pytest.mark.parametrize("paged", [False, True])
+def test_mock_news_source_supports_extended_stream_parameters(paged: bool) -> None:
+    """MockNewsSource enforces all extended stream parameters via korpus.stream."""
+    registry = SourceRegistry()
+    registry.register_source("news", MockNewsSource)
+
+    # limit=None yields all records.
+    all_docs = list(korpus.stream("news", paged=paged, limit=None, registry=registry))
+    assert [doc.id for doc in all_docs] == ["news-1", "news-2", "news-3"]
+    assert all(doc.authors == [] for doc in all_docs)
+
+    # limit=N caps yielded results.
+    capped_docs = list(korpus.stream("news", paged=paged, limit=2, registry=registry))
+    assert [doc.id for doc in capped_docs] == ["news-1", "news-2"]
+
+    # since filters inclusively by date.
+    since_docs = list(korpus.stream("news", paged=paged, since="2026-01-11", registry=registry))
+    assert [doc.id for doc in since_docs] == ["news-2", "news-3"]
+
+    # language filters normalized ISO codes.
+    fr_docs = list(korpus.stream("news", paged=paged, language=" FR ", registry=registry))
+    assert [doc.id for doc in fr_docs] == ["news-2"]
+
+    # search filters via case-insensitive re.search over body (paged=False) and pages (paged=True).
+    searched_docs = list(
+        korpus.stream(
+            "news",
+            paged=paged,
+            search=r"paragraph\s+two",
+            include_authors=True,
+            registry=registry,
+        )
+    )
+    assert [doc.id for doc in searched_docs] == ["news-1"]
+    assert searched_docs[0].authors == ["Alice Reporter"]
+
+    # include_authors=True populates authors when available and leaves [] when unavailable.
+    with_authors = list(korpus.stream("news", paged=paged, include_authors=True, registry=registry))
+    assert with_authors[0].authors == ["Alice Reporter"]
+    assert with_authors[1].authors == ["Bob Correspondent", "Carol Editor"]
+    assert with_authors[2].authors == []
+
+
+@pytest.mark.parametrize("paged", [False, True])
+def test_custom_source_fallback_semantics_via_korpus_stream(paged: bool) -> None:
+    """Custom sources handle since, language, search, and authors fallbacks uniformly."""
+    registry = SourceRegistry()
+
+    @registry.register_source("archive")
+    class ArchiveFallbackSource(DataSource):
+        def stream(
+            self,
+            query: str | None = None,
+            *,
+            paged: bool = False,
+            since: str | dt.date | None = None,
+            language: str | None = None,
+            limit: int | None = None,
+            search: str | None = None,
+            include_authors: bool = False,
+            **kwargs: Any,
+        ) -> Iterator[Document]:
+            self.validate_limit(limit)
+            self.normalize_language(language)
+            if self.parse_since(since) is not None:
+                return self.empty_stream()
+
+            docs = [
+                Document(
+                    id="arch-1",
+                    title="First Entry",
+                    authors=["Archive Author"] if include_authors else [],
+                    **format_text(
+                        pages=["Page A.", "Thalamus Memory notes."],
+                        paged=paged,
+                    ).as_dict(),
+                ),
+                Document(
+                    id="arch-2",
+                    title="Second Entry",
+                    authors=[],
+                    **format_text(pages=["Unrelated page."], paged=paged).as_dict(),
+                ),
+            ]
+            return filter_documents_by_search(docs, search, limit=limit)
+
+    # Unsupported since returns [].
+    assert list(korpus.stream("archive", paged=paged, since="2026-01-01", registry=registry)) == []
+
+    # Unsupported language is ignored and returns all documents.
+    lang_docs = list(korpus.stream("archive", paged=paged, language="ja", registry=registry))
+    assert [doc.id for doc in lang_docs] == ["arch-1", "arch-2"]
+    assert all(doc.authors == [] for doc in lang_docs)
+
+    # Client-side re.search over body/pages + include_authors fallback for missing authors.
+    matches = list(
+        korpus.stream(
+            "archive",
+            paged=paged,
+            search=r"thalamus\s+memory",
+            include_authors=True,
+            limit=1,
+            registry=registry,
+        )
+    )
+    assert [doc.id for doc in matches] == ["arch-1"]
+    assert matches[0].authors == ["Archive Author"]
+
+    no_author_docs = list(
+        korpus.stream("archive", paged=paged, include_authors=True, registry=registry)
+    )
+    assert no_author_docs[1].authors == []
