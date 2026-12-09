@@ -3,7 +3,15 @@
 from importlib.metadata import PackageNotFoundError, version
 
 from korpus.base import DataSource
+from korpus.exceptions import (
+    KorpusError,
+    RateLimitError,
+    SourceFetchError,
+    SourceNotFoundError,
+)
+from korpus.http import HttpClient, RateLimiter
 from korpus.models import Document, ScientificPaperDocument
+from korpus.pagination import paginate_cursor, paginate_offset
 from korpus.registry import (
     SourceRegistry,
     UnknownSourceError,
@@ -12,6 +20,7 @@ from korpus.registry import (
     list_sources,
     register_source,
 )
+from korpus.text import TextContent, format_text, join_pages, split_pages
 
 try:
     __version__ = version("korpus")
@@ -21,12 +30,24 @@ except PackageNotFoundError:  # pragma: no cover - fallback when not installed
 __all__ = [
     "DataSource",
     "Document",
+    "HttpClient",
+    "KorpusError",
+    "RateLimitError",
+    "RateLimiter",
     "ScientificPaperDocument",
+    "SourceFetchError",
+    "SourceNotFoundError",
     "SourceRegistry",
+    "TextContent",
     "UnknownSourceError",
     "__version__",
     "default_registry",
+    "format_text",
     "get_source",
+    "join_pages",
     "list_sources",
+    "paginate_cursor",
+    "paginate_offset",
     "register_source",
+    "split_pages",
 ]

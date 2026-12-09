@@ -5,12 +5,13 @@ from collections.abc import Callable, Sequence
 from typing import Any, TypeAlias, TypeVar, overload
 
 from korpus.base import DataSource
+from korpus.exceptions import KorpusError
 
 SourceFactory: TypeAlias = type[DataSource] | Callable[..., DataSource]
 _SourceT = TypeVar("_SourceT", bound=SourceFactory)
 
 
-class UnknownSourceError(KeyError):
+class UnknownSourceError(KorpusError, KeyError):
     """Raised when resolving a data source name that is not registered."""
 
     def __init__(self, name: str, available: Sequence[str] = ()) -> None:
