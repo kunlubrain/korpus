@@ -20,7 +20,7 @@ from korpus.registry import (
     list_sources,
     register_source,
 )
-from korpus.sources import ArxivSource
+from korpus.sources import ArxivSource, OpenAlexSource
 from korpus.text import TextContent, format_text, join_pages, split_pages
 
 try:
@@ -34,6 +34,7 @@ __all__ = [
     "Document",
     "HttpClient",
     "KorpusError",
+    "OpenAlexSource",
     "RateLimitError",
     "RateLimiter",
     "ScientificPaperDocument",
