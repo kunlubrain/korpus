@@ -1,0 +1,15 @@
+{
+  "agentMode": "accept-edits",
+  "permissions": {
+    "allow": [
+      "command(git)",
+      "command(gh)",
+      "command(python)",
+      "command(pytest)",
+      "command(npm)",
+      "command(ruff)",
+      "command(mypy)"
+    ]
+  }
+}
+
