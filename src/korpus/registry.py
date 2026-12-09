@@ -1,11 +1,12 @@
 """Registry and factory for korpus data sources."""
 
 import inspect
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any, TypeAlias, TypeVar, overload
 
 from korpus.base import DataSource
 from korpus.exceptions import KorpusError
+from korpus.models import Document
 
 SourceFactory: TypeAlias = type[DataSource] | Callable[..., DataSource]
 _SourceT = TypeVar("_SourceT", bound=SourceFactory)
@@ -188,6 +189,72 @@ def list_sources() -> list[str]:
     return default_registry.list_sources()
 
 
+def _close_source(source: DataSource) -> None:
+    """Close ``source`` if it defines a callable ``close`` method."""
+    close_fn = getattr(source, "close", None)
+    if callable(close_fn):
+        close_fn()
+
+
+def stream(
+    source_name: str,
+    query: str | None = None,
+    *,
+    paged: bool = False,
+    limit: int | None = None,
+    source_kwargs: Mapping[str, Any] | None = None,
+    registry: SourceRegistry | None = None,
+    **kwargs: Any,
+) -> Iterator[Document]:
+    """Instantiate a registered source and lazily stream its documents.
+
+    Args:
+        source_name: Name of the registered source (e.g. ``"arxiv"`` or ``"openalex"``).
+        query: Optional search or filter query passed to ``source.stream()``.
+        paged: When ``False`` (default), populate ``body`` and leave ``pages=None``.
+            When ``True``, populate ``pages`` as ``list[str]`` and leave ``body=None``.
+        limit: Maximum number of documents to yield, or ``None`` for no limit.
+        source_kwargs: Optional keyword arguments forwarded to source instantiation
+            (for example ``{"mailto": "you@example.org"}``).
+        registry: Optional :class:`SourceRegistry` to resolve ``source_name`` from.
+            Defaults to the global registry via :func:`get_source`.
+        **kwargs: Additional source-specific keyword arguments forwarded to
+            ``source.stream()``.
+
+    Returns:
+        A lazy :class:`~collections.abc.Iterator` yielding
+        :class:`~korpus.models.Document` instances. Closes the underlying source
+        (when it implements ``close()``) once iteration completes or is closed.
+    """
+    if source_kwargs is None:
+        resolved_source_kwargs: dict[str, Any] = {}
+    elif isinstance(source_kwargs, Mapping):
+        resolved_source_kwargs = dict(source_kwargs)
+    else:
+        raise TypeError(
+            f"source_kwargs must be a mapping or None, got {type(source_kwargs).__name__!r}."
+        )
+
+    source = (
+        get_source(source_name, **resolved_source_kwargs)
+        if registry is None
+        else registry.get_source(source_name, **resolved_source_kwargs)
+    )
+    try:
+        iterator = source.stream(query, paged=paged, limit=limit, **kwargs)
+    except BaseException:
+        _close_source(source)
+        raise
+
+    def _iterate() -> Iterator[Document]:
+        try:
+            yield from iterator
+        finally:
+            _close_source(source)
+
+    return _iterate()
+
+
 __all__ = [
     "SourceFactory",
     "SourceRegistry",
@@ -196,4 +263,5 @@ __all__ = [
     "get_source",
     "list_sources",
     "register_source",
+    "stream",
 ]

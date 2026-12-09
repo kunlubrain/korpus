@@ -19,6 +19,7 @@ from korpus.registry import (
     get_source,
     list_sources,
     register_source,
+    stream,
 )
 from korpus.sources import ArxivSource, OpenAlexSource
 from korpus.text import TextContent, format_text, join_pages, split_pages
@@ -53,4 +54,5 @@ __all__ = [
     "paginate_offset",
     "register_source",
     "split_pages",
+    "stream",
 ]
