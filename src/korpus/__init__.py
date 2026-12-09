@@ -20,6 +20,7 @@ from korpus.registry import (
     list_sources,
     register_source,
 )
+from korpus.sources import ArxivSource
 from korpus.text import TextContent, format_text, join_pages, split_pages
 
 try:
@@ -28,6 +29,7 @@ except PackageNotFoundError:  # pragma: no cover - fallback when not installed
     __version__ = "0.1.0"
 
 __all__ = [
+    "ArxivSource",
     "DataSource",
     "Document",
     "HttpClient",
