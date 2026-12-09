@@ -22,7 +22,14 @@ from korpus.registry import (
     stream,
 )
 from korpus.sources import ArxivSource, OpenAlexSource
-from korpus.text import TextContent, format_text, join_pages, split_pages
+from korpus.text import (
+    TextContent,
+    filter_documents_by_search,
+    format_text,
+    join_pages,
+    matches_search,
+    split_pages,
+)
 
 try:
     __version__ = version("korpus")
@@ -46,10 +53,12 @@ __all__ = [
     "UnknownSourceError",
     "__version__",
     "default_registry",
+    "filter_documents_by_search",
     "format_text",
     "get_source",
     "join_pages",
     "list_sources",
+    "matches_search",
     "paginate_cursor",
     "paginate_offset",
     "register_source",

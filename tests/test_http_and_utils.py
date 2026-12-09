@@ -1,6 +1,8 @@
 """Unit tests for exceptions, HTTP client, rate limiting, pagination, and text helpers."""
 
 import datetime as dt
+import re
+from collections.abc import Iterator
 from email.utils import format_datetime
 from typing import Any
 
@@ -13,12 +15,15 @@ from korpus import (
     KorpusError,
     RateLimiter,
     RateLimitError,
+    ScientificPaperDocument,
     SourceFetchError,
     SourceNotFoundError,
     TextContent,
     UnknownSourceError,
+    filter_documents_by_search,
     format_text,
     join_pages,
+    matches_search,
     paginate_cursor,
     paginate_offset,
     split_pages,
@@ -51,10 +56,16 @@ from korpus.text import (
     TextContent as TextModuleContent,
 )
 from korpus.text import (
+    filter_documents_by_search as TextModuleFilterDocumentsBySearch,
+)
+from korpus.text import (
     format_text as TextModuleFormatText,
 )
 from korpus.text import (
     join_pages as TextModuleJoinPages,
+)
+from korpus.text import (
+    matches_search as TextModuleMatchesSearch,
 )
 from korpus.text import (
     split_pages as TextModuleSplitPages,
@@ -70,8 +81,10 @@ def test_top_level_exports_and_exception_hierarchy() -> None:
     assert HttpClient is HttpModuleClient
     assert RateLimiter is HttpModuleRateLimiter
     assert TextContent is TextModuleContent
+    assert filter_documents_by_search is TextModuleFilterDocumentsBySearch
     assert format_text is TextModuleFormatText
     assert join_pages is TextModuleJoinPages
+    assert matches_search is TextModuleMatchesSearch
     assert split_pages is TextModuleSplitPages
     assert paginate_cursor is PaginationModuleCursor
     assert paginate_offset is PaginationModuleOffset
@@ -574,3 +587,160 @@ def test_format_text_paged_with_page_size_splits_oversized_raw_pages() -> None:
     )
     assert result.body is None
     assert result.pages == ["first second", "third", "fourth"]
+
+
+def test_matches_search_unpaged_paged_metadata_only_and_regex() -> None:
+    """matches_search matches body/pages case-insensitively and handles metadata-only docs."""
+    unpaged_doc = Document(
+        id="d-body",
+        title="Unrelated Title",
+        body="Cortico-THALAMUS loops support working Memory.",
+    )
+    assert matches_search(unpaged_doc, "thalamus") is True
+    assert matches_search(unpaged_doc, r"thalamus\s+loops.*memory") is True
+    assert matches_search(unpaged_doc, r"\bhippocampus\b") is False
+
+    paged_doc = Document(
+        id="d-pages",
+        title="Paged Paper",
+        pages=["Introduction without match.", "Section on THALAMIC memory circuits."],
+    )
+    assert matches_search(paged_doc, r"thalamic\s+memory") is True
+    assert matches_search(paged_doc, r"^\s*introduction") is True
+    assert matches_search(paged_doc, r"cerebellum") is False
+
+    # Metadata-only documents (body=None, pages=None) never raise and return False,
+    # even when title contains the term.
+    metadata_doc = Document(id="d-meta", title="Thalamus Memory Review")
+    assert metadata_doc.body is None
+    assert metadata_doc.pages is None
+    assert matches_search(metadata_doc, "thalamus") is False
+
+    # Empty body or empty pages also evaluate safely to False.
+    assert matches_search(Document(id="d-empty-body", title="Empty", body=""), "thalamus") is False
+    assert (
+        matches_search(Document(id="d-empty-pages", title="Empty", pages=[]), "thalamus") is False
+    )
+    assert (
+        matches_search(Document(id="d-blank-pages", title="Empty", pages=["", "  "]), "thalamus")
+        is False
+    )
+
+    # Pre-compiled re.Pattern objects use their configured flags without error.
+    assert matches_search(unpaged_doc, re.compile(r"WORKING\s+memory", re.IGNORECASE)) is True
+    assert matches_search(unpaged_doc, re.compile(r"WORKING")) is False
+
+
+def test_matches_search_validation_errors() -> None:
+    """matches_search rejects invalid regexes, blank patterns, and non-string patterns."""
+    doc = Document(id="d1", title="Test", body="Thalamus memory")
+
+    for bad_regex in ("[unclosed", "(unclosed", "*invalid"):
+        with pytest.raises(ValueError, match="Invalid search regex pattern"):
+            matches_search(doc, bad_regex)
+
+    for blank in ("", "   "):
+        with pytest.raises(ValueError, match="blank"):
+            matches_search(doc, blank)
+
+    with pytest.raises(TypeError, match="str or re.Pattern"):
+        matches_search(doc, 123)  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError, match="str regex pattern"):
+        matches_search(doc, re.compile(b"thalamus"))  # type: ignore[arg-type]
+
+
+def test_filter_documents_by_search_lazy_streaming_and_limits() -> None:
+    """filter_documents_by_search streams lazily and enforces limit after filtering."""
+    docs = [
+        ScientificPaperDocument(
+            id="p1",
+            title="Paper 1",
+            body="First study on THALAMUS pathways.",
+            doi="10.1000/1",
+        ),
+        ScientificPaperDocument(
+            id="p2",
+            title="Thalamus in title only",
+            body=None,
+            pages=None,
+            doi="10.1000/2",
+        ),
+        ScientificPaperDocument(
+            id="p3",
+            title="Paper 3",
+            body="Unrelated topic.",
+            doi="10.1000/3",
+        ),
+        ScientificPaperDocument(
+            id="p4",
+            title="Paper 4",
+            pages=["Page one.", "Page two discusses thalamus memory."],
+            doi="10.1000/4",
+        ),
+        ScientificPaperDocument(
+            id="p5",
+            title="Paper 5",
+            body="Another thalamus reference.",
+            doi="10.1000/5",
+        ),
+    ]
+
+    consumed = 0
+
+    def upstream() -> Iterator[ScientificPaperDocument]:
+        nonlocal consumed
+        for doc in docs:
+            consumed += 1
+            yield doc
+
+    # limit=0 yields nothing and does not consume any upstream items.
+    zero_iter = filter_documents_by_search(upstream(), "thalamus", limit=0)
+    assert isinstance(zero_iter, Iterator)
+    assert list(zero_iter) == []
+    assert consumed == 0
+
+    # limit=None yields all matching documents (unpaged and paged), skipping non-matches/meta-only.
+    consumed = 0
+    all_iter = filter_documents_by_search(upstream(), r"thalamus(?:\s+memory)?")
+    assert consumed == 0  # Lazy before iteration starts.
+    all_matches = list(all_iter)
+    assert [d.id for d in all_matches] == ["p1", "p4", "p5"]
+    assert all(isinstance(d, ScientificPaperDocument) for d in all_matches)
+    assert consumed == 5
+
+    # limit=2 stops consuming upstream once 2 matching documents are yielded.
+    consumed = 0
+    limited_matches = list(filter_documents_by_search(upstream(), "thalamus", limit=2))
+    assert [d.id for d in limited_matches] == ["p1", "p4"]
+    assert consumed == 4  # Stopped right after p4 without reading p5.
+
+    # search=None passes documents through without text filtering while still enforcing limit.
+    consumed = 0
+    unfiltered = list(filter_documents_by_search(upstream(), None, limit=2))
+    assert [d.id for d in unfiltered] == ["p1", "p2"]
+    assert consumed == 2
+
+
+def test_filter_documents_by_search_eager_validation() -> None:
+    """filter_documents_by_search validates limit and search pattern eagerly on call."""
+    consumed = 0
+
+    def upstream() -> Iterator[Document]:
+        nonlocal consumed
+        consumed += 1
+        yield Document(id="d1", title="Doc", body="Thalamus")
+
+    with pytest.raises(ValueError, match="non-negative"):
+        filter_documents_by_search(upstream(), "thalamus", limit=-1)
+
+    with pytest.raises(ValueError, match="Invalid search regex pattern"):
+        filter_documents_by_search(upstream(), "[unclosed", limit=0)
+
+    with pytest.raises(ValueError, match="blank"):
+        filter_documents_by_search(upstream(), "   ")
+
+    with pytest.raises(TypeError, match="str or re.Pattern"):
+        filter_documents_by_search(upstream(), 42)  # type: ignore[arg-type]
+
+    assert consumed == 0

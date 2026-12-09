@@ -196,6 +196,48 @@ def test_normalize_language_accepts_codes_and_rejects_invalid_inputs() -> None:
         DataSource.normalize_language(123)  # type: ignore[arg-type]
 
 
+def test_empty_stream_and_unsupported_since_fallback() -> None:
+    """DataSource.empty_stream provides an empty-iterator fallback when since is unsupported."""
+    empty_iter = DataSource.empty_stream()
+    assert isinstance(empty_iter, Iterator)
+    assert list(empty_iter) == []
+
+    class NoDateFilterSource(DataSource):
+        def __init__(self) -> None:
+            self.fetched = 0
+
+        def stream(
+            self,
+            query: str | None = None,
+            *,
+            paged: bool = False,
+            since: str | dt.date | None = None,
+            language: str | None = None,
+            limit: int | None = None,
+            search: str | None = None,
+            include_authors: bool = False,
+            **kwargs: Any,
+        ) -> Iterator[Document]:
+            self.validate_limit(limit)
+            if self.parse_since(since) is not None:
+                return self.empty_stream()
+            self.fetched += 1
+            return iter([Document(id="no-date-1", title="No Date Filter Doc", body="Body text.")])
+
+    source = NoDateFilterSource()
+    assert [d.id for d in source.stream()] == ["no-date-1"]
+    assert source.fetched == 1
+
+    # Unsupported since yields nothing without fetching records.
+    assert list(source.stream(since="2024-01-01")) == []
+    assert list(source.stream(since=dt.date(2024, 1, 1))) == []
+    assert source.fetched == 1
+
+    # Invalid since still raises ValueError.
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        source.stream(since="not-a-date")
+
+
 def test_stream_signatures_and_parameter_forwarding() -> None:
     """DataSource.stream and korpus.stream expose and forward unified parameters."""
     base_params = inspect.signature(DataSource.stream).parameters

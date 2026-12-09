@@ -1,7 +1,13 @@
-"""Shared helpers for formatting and splitting document text into body vs pages."""
+"""Shared helpers for formatting, splitting, and searching document text."""
 
-from collections.abc import Sequence
-from typing import NamedTuple, TypedDict
+import re
+from collections.abc import Iterable, Iterator, Sequence
+from typing import NamedTuple, TypedDict, TypeVar
+
+from korpus.base import DataSource
+from korpus.models import Document
+
+_DocT = TypeVar("_DocT", bound=Document)
 
 
 class TextFields(TypedDict):
@@ -184,10 +190,93 @@ def format_text(
     return TextContent(body=None, pages=None)
 
 
+def _compile_search_pattern(pattern: str | re.Pattern[str]) -> re.Pattern[str]:
+    """Validate and compile a client-side search pattern with ``re.IGNORECASE``."""
+    if isinstance(pattern, re.Pattern):
+        if not isinstance(pattern.pattern, str):
+            raise TypeError("search pattern must be a str regex pattern, not bytes.")
+        return pattern
+    if not isinstance(pattern, str):
+        raise TypeError(
+            f"search pattern must be a str or re.Pattern, got {type(pattern).__name__!r}."
+        )
+    if not pattern.strip():
+        raise ValueError("search pattern must not be blank when provided.")
+    try:
+        return re.compile(pattern, re.IGNORECASE)
+    except re.error as exc:
+        raise ValueError(f"Invalid search regex pattern {pattern!r}: {exc}") from exc
+
+
+def matches_search(doc: Document, pattern: str | re.Pattern[str]) -> bool:
+    """Return ``True`` if ``pattern`` matches ``doc.body`` or any item in ``doc.pages``.
+
+    String patterns are compiled and matched with ``re.IGNORECASE``. Pre-compiled
+    :class:`re.Pattern` instances are matched using their existing flags.
+    Metadata-only documents (``body=None`` and ``pages=None``) and documents
+    with empty text return ``False``.
+
+    Raises:
+        TypeError: If ``pattern`` is neither a ``str`` nor a string
+            :class:`re.Pattern`.
+        ValueError: If ``pattern`` is blank or an invalid regular expression.
+    """
+    compiled = _compile_search_pattern(pattern)
+    if doc.body is not None:
+        return compiled.search(doc.body) is not None
+    if doc.pages is not None:
+        return any(compiled.search(page) is not None for page in doc.pages)
+    return False
+
+
+def filter_documents_by_search(
+    docs: Iterable[_DocT],
+    search: str | re.Pattern[str] | None,
+    *,
+    limit: int | None = None,
+) -> Iterator[_DocT]:
+    """Lazily filter ``docs`` by case-insensitive regex ``search`` and cap at ``limit``.
+
+    Args:
+        docs: Upstream iterable of :class:`~korpus.models.Document` instances.
+        search: Optional regex pattern string (compiled with ``re.IGNORECASE``)
+            or pre-compiled :class:`re.Pattern`. When ``None``, yields upstream
+            documents without text filtering.
+        limit: Maximum number of matching documents to yield, or ``None`` for
+            no limit. When ``0``, yields nothing without consuming ``docs``.
+
+    Returns:
+        A lazy iterator yielding matching documents up to ``limit``.
+
+    Raises:
+        TypeError: If ``search`` is not ``None``, ``str``, or a string
+            :class:`re.Pattern`.
+        ValueError: If ``limit`` is negative, or if ``search`` is blank or an
+            invalid regular expression.
+    """
+    DataSource.validate_limit(limit)
+    compiled = _compile_search_pattern(search) if search is not None else None
+
+    def _iterate() -> Iterator[_DocT]:
+        if limit == 0:
+            return
+        yielded = 0
+        for doc in docs:
+            if compiled is None or matches_search(doc, compiled):
+                yield doc
+                yielded += 1
+                if limit is not None and yielded >= limit:
+                    return
+
+    return _iterate()
+
+
 __all__ = [
     "TextContent",
     "TextFields",
+    "filter_documents_by_search",
     "format_text",
     "join_pages",
+    "matches_search",
     "split_pages",
 ]

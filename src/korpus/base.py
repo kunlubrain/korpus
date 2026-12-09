@@ -4,7 +4,7 @@ import datetime as dt
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Never
 
 from korpus.models import Document
 
@@ -49,12 +49,22 @@ class DataSource(ABC):
                 and leave ``pages=None``. When ``True``, populate ``pages``
                 (when text is available) and leave ``body=None``.
             since: Optional inclusive lower-bound publication date in
-                ``YYYY-MM-DD`` ISO format (or a :class:`datetime.date`).
+                ``YYYY-MM-DD`` ISO format (or a :class:`datetime.date`). Sources
+                without date-filtering support (or in a mode that cannot filter
+                by date) must validate ``since`` via :meth:`parse_since` and
+                return an empty iterator (:meth:`empty_stream`) when a date is
+                provided.
             language: Optional ISO language code (e.g. ``"en"``) to filter
-                documents by language when supported by the source.
-            limit: Maximum number of documents to yield, or ``None`` for no
-                explicit limit.
+                documents by language when supported by the source. Sources
+                without language filtering ignore ``language`` and return all
+                matching documents.
+            limit: Maximum number of documents to yield after any client-side
+                filtering, or ``None`` for no explicit limit. ``0`` yields no
+                documents without fetching upstream records.
             search: Optional search query string (e.g. ``"thalamus memory"``).
+                Sources without native search support fetch documents and apply
+                case-insensitive ``re.search`` filtering against ``body`` or
+                ``pages`` via :func:`~korpus.text.filter_documents_by_search`.
             include_authors: When ``True``, populate ``Document.authors`` if
                 available from the source; when ``False`` (default), leave
                 ``Document.authors`` empty.
@@ -63,6 +73,16 @@ class DataSource(ABC):
         Yields:
             :class:`~korpus.models.Document` instances (or subclasses).
         """
+
+    @staticmethod
+    def empty_stream() -> Iterator[Never]:
+        """Return an empty iterator for unsupported filter fallbacks.
+
+        Data sources that do not support date filtering should validate ``since``
+        via :meth:`parse_since` and return ``self.empty_stream()`` when a
+        non-``None`` date is supplied.
+        """
+        return iter(())
 
     @staticmethod
     def validate_limit(limit: int | None) -> None:
