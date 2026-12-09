@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test & Lint (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Poetry
+        run: pipx install "poetry==1.8.3"
+
+      - name: Configure Poetry
+        run: |
+          poetry config virtualenvs.prefer-active-python true
+          poetry config virtualenvs.in-project true
+
+      - name: Cache virtualenv
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('poetry.lock') }}
+
+      - name: Install dependencies
+        run: poetry install --no-interaction
+
+      - name: Validate Poetry configuration
+        run: poetry check --lock
+
+      - name: Run ruff linter
+        run: poetry run ruff check .
+
+      - name: Run mypy type checks
+        run: poetry run mypy src tests
+
+      - name: Run pytest
+        run: poetry run pytest
+
+  package:
+    name: Build & Verify Package
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Poetry
+        run: pipx install "poetry==1.8.3"
+
+      - name: Configure Poetry
+        run: poetry config virtualenvs.prefer-active-python true
+
+      - name: Build sdist and wheel
+        run: poetry build
+
+      - name: Verify built distribution artifacts
+        run: |
+          test -f dist/korpus-*.whl
+          test -f dist/korpus-*.tar.gz
+          ls -la dist
+
+      - name: Install built wheel in clean virtualenv and verify
+        run: |
+          python -m venv /tmp/korpus-venv
+          /tmp/korpus-venv/bin/pip install --upgrade pip
+          /tmp/korpus-venv/bin/pip install dist/*.whl
+          /tmp/korpus-venv/bin/python -c "import korpus; sources = korpus.list_sources(); print(sources); assert sources == ['arxiv', 'openalex']"

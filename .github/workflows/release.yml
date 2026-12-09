@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Verify & Build Distributions
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Poetry
+        run: pipx install "poetry==1.8.3"
+
+      - name: Configure Poetry
+        run: |
+          poetry config virtualenvs.prefer-active-python true
+          poetry config virtualenvs.in-project true
+
+      - name: Install dependencies
+        run: poetry install --no-interaction
+
+      - name: Verify tag matches package version
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          PACKAGE_VERSION="$(poetry version --short)"
+          EXPECTED_TAG="v${PACKAGE_VERSION}"
+          if [ "${TAG_NAME}" != "${EXPECTED_TAG}" ]; then
+            echo "Tag '${TAG_NAME}' does not match package version '${PACKAGE_VERSION}' (expected '${EXPECTED_TAG}')." >&2
+            exit 1
+          fi
+
+      - name: Validate Poetry configuration and run checks
+        run: |
+          poetry check --lock
+          poetry run ruff check .
+          poetry run mypy src tests
+          poetry run pytest
+
+      - name: Build sdist and wheel
+        run: poetry build
+
+      - name: Verify built wheel in clean virtualenv
+        run: |
+          python -m venv /tmp/korpus-release-venv
+          /tmp/korpus-release-venv/bin/pip install --upgrade pip
+          /tmp/korpus-release-venv/bin/pip install dist/*.whl
+          /tmp/korpus-release-venv/bin/python -c "import korpus; sources = korpus.list_sources(); print(sources); assert sources == ['arxiv', 'openalex']"
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/korpus
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1

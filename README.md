@@ -215,10 +215,48 @@ All library exceptions inherit from `korpus.KorpusError`:
 
 ```bash
 poetry install
+poetry check --lock
 poetry run pytest
 poetry run ruff check .
 poetry run mypy src tests
+poetry build
 ```
+
+## Releasing
+
+Publishing to PyPI is automated via [`.github/workflows/release.yml`](.github/workflows/release.yml) using PyPI Trusted Publishing (OIDC).
+
+### One-Time Setup
+
+1. In PyPI project settings, add a **Trusted Publisher** for GitHub repository `kunlubrain/korpus` with workflow filename `release.yml` and environment name `pypi`.
+2. In the GitHub repository settings, create an environment named `pypi` (optionally with required reviewers).
+
+### Cutting a Release
+
+1. Update the package version in `pyproject.toml` (for example, `poetry version patch`) and ensure `poetry.lock` is in sync:
+
+   ```bash
+   poetry version 0.1.1
+   poetry check --lock
+   ```
+
+2. Run tests, linting, type checks, and a local build check:
+
+   ```bash
+   poetry run pytest
+   poetry run ruff check .
+   poetry run mypy src tests
+   poetry build
+   ```
+
+3. Commit the version bump to `main`, then create and push a `v<version>` tag matching `pyproject.toml`:
+
+   ```bash
+   git tag v0.1.1
+   git push origin v0.1.1
+   ```
+
+Pushing the tag triggers the release workflow, which verifies that the tag matches the package version, runs all checks, builds the wheel and source distribution, tests installing the wheel in a clean virtual environment, and publishes to PyPI.
 
 ## License
 
