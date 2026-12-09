@@ -1,0 +1,355 @@
+"""Unit tests for the DataSource streaming interface and SourceRegistry."""
+
+import datetime as dt
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+
+import korpus
+from korpus import (
+    DataSource,
+    Document,
+    SourceRegistry,
+    UnknownSourceError,
+    default_registry,
+    get_source,
+    list_sources,
+    register_source,
+)
+from korpus.base import DataSource as BaseDataSource
+from korpus.registry import (
+    SourceRegistry as RegistrySourceRegistry,
+)
+from korpus.registry import (
+    UnknownSourceError as RegistryUnknownSourceError,
+)
+
+
+class NewsDocument(Document):
+    """Custom heterogeneous document subclass representing a news article."""
+
+    outlet: str
+
+
+class PatentDocument(Document):
+    """Custom heterogeneous document subclass representing a patent filing."""
+
+    patent_number: str
+
+
+class MockNewsSource(DataSource):
+    """Mock heterogeneous news source supporting query, paged, limit, and config."""
+
+    name = "news"
+
+    def __init__(self, outlet: str = "Daily Wire") -> None:
+        self.outlet = outlet
+        self._records: list[dict[str, Any]] = [
+            {
+                "id": "news-1",
+                "title": "AI Standards Released",
+                "date": dt.date(2026, 1, 10),
+                "pages": ["AI Standards paragraph one.", "AI Standards paragraph two."],
+                "url": "https://news.example.org/1",
+                "topic": "tech",
+            },
+            {
+                "id": "news-2",
+                "title": "Climate Summit Report",
+                "date": dt.date(2026, 1, 11),
+                "pages": ["Climate Summit summary page."],
+                "url": "https://news.example.org/2",
+                "topic": "policy",
+            },
+            {
+                "id": "news-3",
+                "title": "Metadata Only Notice",
+                "date": dt.date(2026, 1, 12),
+                "pages": None,
+                "url": "https://news.example.org/3",
+                "topic": "tech",
+            },
+        ]
+
+    def stream(
+        self,
+        query: str | None = None,
+        *,
+        paged: bool = False,
+        limit: int | None = None,
+        **kwargs: Any,
+    ) -> Iterator[Document]:
+        self.validate_limit(limit)
+        topic = kwargs.get("topic")
+        yielded = 0
+
+        for record in self._records:
+            if limit is not None and yielded >= limit:
+                return
+            if query is not None and query.lower() not in record["title"].lower():
+                continue
+            if topic is not None and record["topic"] != topic:
+                continue
+
+            raw_pages: list[str] | None = record["pages"]
+            body: str | None = None
+            pages: list[str] | None = None
+            if raw_pages is not None:
+                if paged:
+                    pages = list(raw_pages)
+                else:
+                    body = "\n\n".join(raw_pages)
+
+            yielded += 1
+            yield NewsDocument(
+                id=record["id"],
+                title=record["title"],
+                date=record["date"],
+                body=body,
+                pages=pages,
+                url=record["url"],
+                source_id=record["id"],
+                outlet=self.outlet,
+                extra={"topic": record["topic"]},
+            )
+
+
+def test_top_level_exports_match_canonical_modules() -> None:
+    """Top-level korpus exports reference the canonical base and registry objects."""
+    assert DataSource is BaseDataSource
+    assert SourceRegistry is RegistrySourceRegistry
+    assert UnknownSourceError is RegistryUnknownSourceError
+    assert korpus.register_source is register_source
+    assert korpus.get_source is get_source
+    assert korpus.list_sources is list_sources
+
+
+def test_data_source_cannot_be_instantiated_directly() -> None:
+    """DataSource is abstract and enforces implementing stream()."""
+    with pytest.raises(TypeError, match="abstract"):
+        DataSource()  # type: ignore[abstract]
+
+    class IncompleteSource(DataSource):
+        pass
+
+    with pytest.raises(TypeError, match="stream"):
+        IncompleteSource()  # type: ignore[abstract]
+
+
+def test_validate_limit_accepts_non_negative_and_rejects_negative() -> None:
+    """validate_limit accepts None, zero, and positive integers, rejecting negatives."""
+    DataSource.validate_limit(None)
+    DataSource.validate_limit(0)
+    DataSource.validate_limit(10)
+
+    with pytest.raises(ValueError, match="non-negative"):
+        DataSource.validate_limit(-1)
+
+
+def test_register_list_resolve_and_stream_mock_source_paged_and_unpaged() -> None:
+    """A custom mock source registers cleanly and honors paged=False and paged=True."""
+    registry = SourceRegistry()
+    returned = registry.register_source("news", MockNewsSource)
+
+    assert returned is MockNewsSource
+    assert registry.list_sources() == ["news"]
+    assert "news" in registry
+    assert len(registry) == 1
+
+    source = registry.get_source("news", outlet="Global Gazette")
+    assert isinstance(source, MockNewsSource)
+    assert source.outlet == "Global Gazette"
+
+    # Unpaged stream (default): body populated when text exists, pages=None.
+    unpaged_iter = source.stream()
+    assert isinstance(unpaged_iter, Iterator)
+    unpaged_docs = list(unpaged_iter)
+    assert len(unpaged_docs) == 3
+    assert all(isinstance(doc, NewsDocument) for doc in unpaged_docs)
+    assert unpaged_docs[0].body == "AI Standards paragraph one.\n\nAI Standards paragraph two."
+    assert unpaged_docs[0].pages is None
+    assert unpaged_docs[1].body == "Climate Summit summary page."
+    assert unpaged_docs[1].pages is None
+    # Document with no available text leaves both body and pages as None.
+    assert unpaged_docs[2].body is None
+    assert unpaged_docs[2].pages is None
+
+    # Paged stream: pages populated as list[str] when text exists, body=None.
+    paged_docs = list(source.stream(paged=True))
+    assert len(paged_docs) == 3
+    assert paged_docs[0].body is None
+    assert paged_docs[0].pages == [
+        "AI Standards paragraph one.",
+        "AI Standards paragraph two.",
+    ]
+    assert paged_docs[1].body is None
+    assert paged_docs[1].pages == ["Climate Summit summary page."]
+    assert paged_docs[2].body is None
+    assert paged_docs[2].pages is None
+
+
+def test_stream_query_limit_and_kwargs_filtering() -> None:
+    """Mock source respects query, limit, kwargs, and lazy iterator consumption."""
+    registry = SourceRegistry()
+    registry.register_source("news", MockNewsSource)
+    source = registry.get_source("news")
+
+    assert list(source.stream(limit=0)) == []
+
+    tech_docs = list(source.stream(topic="tech", limit=1, paged=True))
+    assert len(tech_docs) == 1
+    assert tech_docs[0].id == "news-1"
+    assert tech_docs[0].pages == ["AI Standards paragraph one.", "AI Standards paragraph two."]
+
+    queried_docs = list(source.stream(query="climate"))
+    assert [doc.id for doc in queried_docs] == ["news-2"]
+
+    with pytest.raises(ValueError, match="non-negative"):
+        list(source.stream(limit=-5))
+
+
+def test_heterogeneous_sources_plug_in_uniformly_via_decorator_and_factory() -> None:
+    """Multiple heterogeneous sources stream through the exact same interface."""
+    registry = SourceRegistry()
+    registry.register_source("news", MockNewsSource)
+
+    @registry.register_source("patent")
+    class MockPatentSource(DataSource):
+        def __init__(self, jurisdiction: str = "US") -> None:
+            self.jurisdiction = jurisdiction
+
+        def stream(
+            self,
+            query: str | None = None,
+            *,
+            paged: bool = False,
+            limit: int | None = None,
+            **kwargs: Any,
+        ) -> Iterator[Document]:
+            self.validate_limit(limit)
+            claims = ["Claim 1: Apparatus.", "Claim 2: Method."]
+            docs = [
+                PatentDocument(
+                    id="pat-1",
+                    title="Quantum Widget",
+                    body=None if paged else "\n".join(claims),
+                    pages=claims if paged else None,
+                    patent_number=f"{self.jurisdiction}999999B1",
+                )
+            ]
+            for idx, doc in enumerate(docs):
+                if limit is not None and idx >= limit:
+                    return
+                if query is None or query.lower() in doc.title.lower():
+                    yield doc
+
+    assert registry.list_sources() == ["news", "patent"]
+
+    sources: list[DataSource] = [
+        registry.get_source("news"),
+        registry.get_source("patent", jurisdiction="EP"),
+    ]
+    all_docs: list[Document] = [doc for src in sources for doc in src.stream(paged=True, limit=1)]
+
+    assert len(all_docs) == 2
+    assert isinstance(all_docs[0], NewsDocument)
+    assert isinstance(all_docs[1], PatentDocument)
+    assert all_docs[1].patent_number == "EP999999B1"
+    assert all_docs[1].body is None
+    assert all_docs[1].pages == ["Claim 1: Apparatus.", "Claim 2: Method."]
+
+
+def test_registry_supports_callable_factory_and_validates_return_type() -> None:
+    """SourceRegistry supports callable factories and validates returned instances."""
+    registry = SourceRegistry()
+    registry.register_source("news_factory", lambda prefix="Reuters": MockNewsSource(outlet=prefix))
+
+    source = registry.get_source("news_factory", prefix="AP")
+    assert isinstance(source, MockNewsSource)
+    assert source.outlet == "AP"
+
+    registry.register_source("bad_factory", lambda: "not a source")  # type: ignore[type-var]
+    with pytest.raises(TypeError, match="expected a DataSource instance"):
+        registry.get_source("bad_factory")
+
+
+def test_registry_unknown_source_error_is_clear() -> None:
+    """Resolving an unknown source raises UnknownSourceError with helpful context."""
+    empty_registry = SourceRegistry()
+    with pytest.raises(UnknownSourceError) as empty_exc_info:
+        empty_registry.get_source("arxiv")
+
+    assert isinstance(empty_exc_info.value, KeyError)
+    assert "arxiv" in str(empty_exc_info.value)
+    assert "No sources are currently registered" in str(empty_exc_info.value)
+
+    populated_registry = SourceRegistry()
+    populated_registry.register_source("news", MockNewsSource)
+    with pytest.raises(UnknownSourceError) as pop_exc_info:
+        populated_registry.get_source("openalex")
+
+    assert "openalex" in str(pop_exc_info.value)
+    assert "news" in str(pop_exc_info.value)
+
+
+def test_registry_validation_duplicates_overwrite_and_removal() -> None:
+    """Registry validates inputs, guards against duplicates, and supports removal."""
+    registry = SourceRegistry()
+
+    with pytest.raises(ValueError, match="non-empty"):
+        registry.register_source("   ", MockNewsSource)
+
+    with pytest.raises(TypeError, match="must be a str"):
+        registry.register_source(123, MockNewsSource)  # type: ignore[call-overload]
+
+    with pytest.raises(TypeError, match="must subclass DataSource"):
+        registry.register_source("not_source", Document)  # type: ignore[type-var]
+
+    with pytest.raises(TypeError, match="abstract"):
+        registry.register_source("abstract_base", DataSource)
+
+    with pytest.raises(TypeError, match="DataSource subclass or callable factory"):
+        registry.register_source("bad_obj", "not_callable")  # type: ignore[call-overload]
+
+    registry.register_source("news", MockNewsSource)
+    with pytest.raises(ValueError, match="already registered"):
+        registry.register_source("news", MockNewsSource)
+
+    # Overwrite replaces the existing registration cleanly.
+    registry.register_source(
+        "news",
+        lambda: MockNewsSource(outlet="Overwritten"),
+        overwrite=True,
+    )
+    overwritten_source = registry.get_source("news")
+    assert isinstance(overwritten_source, MockNewsSource)
+    assert overwritten_source.outlet == "Overwritten"
+
+    registry.unregister_source("news")
+    assert "news" not in registry
+    assert registry.list_sources() == []
+
+    with pytest.raises(UnknownSourceError, match="news"):
+        registry.unregister_source("news")
+
+    registry.register_source("news", MockNewsSource)
+    registry.clear()
+    assert len(registry) == 0
+
+
+def test_module_level_default_registry_helpers() -> None:
+    """Top-level register_source, get_source, and list_sources delegate to default_registry."""
+    source_name = "_test_mock_news"
+    try:
+        register_source(source_name, MockNewsSource, overwrite=True)
+        assert source_name in list_sources()
+
+        source = get_source(source_name, outlet="Default Registry News")
+        docs = list(source.stream(limit=1))
+        assert len(docs) == 1
+        assert isinstance(docs[0], NewsDocument)
+        assert docs[0].outlet == "Default Registry News"
+    finally:
+        if source_name in default_registry:
+            default_registry.unregister_source(source_name)
