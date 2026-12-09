@@ -41,6 +41,7 @@ class _ParsedWork:
     url: str | None
     pdf_url: str | None
     doi: str | None
+    authors: tuple[str, ...]
     abstract: str | None
     fulltext: str | list[str] | None
     extra: dict[str, Any]
@@ -144,6 +145,35 @@ def _validate_text_mode(text_mode: str) -> TextMode:
     return text_mode  # type: ignore[return-value]
 
 
+def _clean_search_param(value: object, *, name: str) -> str | None:
+    """Validate an optional non-blank string search parameter."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a str or None, got {type(value).__name__!r}.")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{name} must not be blank when provided.")
+    return cleaned
+
+
+def _build_filter_expr(
+    base_filter: str | None,
+    *,
+    since_date: dt.date | None,
+    language: str | None,
+) -> str | None:
+    """Merge caller-supplied OpenAlex filter clauses with ``since`` and ``language``."""
+    clauses: list[str] = []
+    if base_filter is not None:
+        clauses.append(base_filter)
+    if since_date is not None:
+        clauses.append(f"from_publication_date:{since_date.isoformat()}")
+    if language is not None:
+        clauses.append(f"language:{language}")
+    return ",".join(clauses) if clauses else None
+
+
 def _resolve_pdf_extractor(pdf_extractor: PdfExtractor | None) -> PdfExtractor:
     if pdf_extractor is not None:
         return pdf_extractor
@@ -237,10 +267,10 @@ def _parse_work(work: Mapping[str, Any], *, request_url: str | None = None) -> _
         if pages:
             fulltext = pages
 
+    authors: list[str] = []
     extra: dict[str, Any] = {}
     authorships = work.get("authorships")
     if isinstance(authorships, Sequence) and not isinstance(authorships, str | bytes):
-        authors: list[str] = []
         for authorship in authorships:
             if not isinstance(authorship, Mapping):
                 continue
@@ -251,9 +281,11 @@ def _parse_work(work: Mapping[str, Any], *, request_url: str | None = None) -> _
             if name is None:
                 name = _clean_optional_str(authorship.get("raw_author_name"))
             if name is not None:
-                authors.append(_normalize_whitespace(name))
+                normalized_name = _normalize_whitespace(name)
+                if normalized_name:
+                    authors.append(normalized_name)
         if authors:
-            extra["authors"] = authors
+            extra["authors"] = list(authors)
 
     pub_year = work.get("publication_year")
     if isinstance(pub_year, int) and not isinstance(pub_year, bool):
@@ -299,6 +331,7 @@ def _parse_work(work: Mapping[str, Any], *, request_url: str | None = None) -> _
         url=url,
         pdf_url=pdf_url,
         doi=doi,
+        authors=tuple(authors),
         abstract=abstract,
         fulltext=fulltext,
         extra=extra,
@@ -456,19 +489,39 @@ class OpenAlexSource(DataSource):
         query: str | None = None,
         *,
         paged: bool = False,
+        since: str | dt.date | None = None,
+        language: str | None = None,
         limit: int | None = None,
+        search: str | None = None,
+        include_authors: bool = False,
         **kwargs: Any,
     ) -> Iterator[ScientificPaperDocument]:
         """Stream OpenAlex works matching ``query`` lazily as an iterator.
 
         Args:
             query: Optional full-text search query sent via OpenAlex's ``search``
-                parameter. When ``None``, all works (or works matching ``filter``)
-                are streamed.
+                parameter. Mutually exclusive with ``search``; providing both
+                raises :class:`ValueError`. When both ``query`` and ``search``
+                are ``None``, all works (or works matching ``filter``) are
+                streamed.
             paged: When ``False`` (default), populate ``body`` and leave
                 ``pages=None``. When ``True``, populate ``pages`` as
                 ``list[str]`` and leave ``body=None``.
+            since: Optional inclusive lower-bound publication date in
+                ``YYYY-MM-DD`` ISO format (or a :class:`datetime.date`). When
+                provided, appends ``from_publication_date:<YYYY-MM-DD>`` to the
+                OpenAlex ``filter`` query parameter.
+            language: Optional ISO language code (e.g. ``"en"``). Normalized to
+                lowercase and appended as ``language:<code>`` to the OpenAlex
+                ``filter`` query parameter.
             limit: Maximum number of works to yield, or ``None`` for all pages.
+                ``0`` yields no works without making HTTP requests.
+            search: Optional full-text search query sent via OpenAlex's native
+                ``search`` parameter. Mutually exclusive with ``query``;
+                providing both raises :class:`ValueError`.
+            include_authors: When ``True``, populate ``Document.authors`` from
+                ``authorships`` (or ``[]`` if unavailable); when ``False``
+                (default), leave ``Document.authors`` as ``[]``.
             **kwargs: Optional per-call overrides:
                 ``cursor`` (``str``), ``page_size`` (``int``), ``filter`` (``str | None``),
                 ``sort`` (``str | None``), ``select`` (``str | Sequence[str] | None``),
@@ -479,13 +532,14 @@ class OpenAlexSource(DataSource):
                 ``join_separator`` (``str``).
         """
         self.validate_limit(limit)
+        since_date = self.parse_since(since)
+        normalized_language = self.normalize_language(language)
 
-        search_query: str | None = None
-        if query is not None:
-            stripped_query = query.strip()
-            if not stripped_query:
-                raise ValueError("query must not be blank when provided.")
-            search_query = stripped_query
+        cleaned_query = _clean_search_param(query, name="query")
+        cleaned_search = _clean_search_param(search, name="search")
+        if cleaned_query is not None and cleaned_search is not None:
+            raise ValueError("Provide at most one of 'query' or 'search', not both.")
+        search_query = cleaned_search if cleaned_search is not None else cleaned_query
 
         initial_cursor_raw: str | None = kwargs.pop("cursor", DEFAULT_INITIAL_CURSOR)
         initial_cursor = (
@@ -501,11 +555,16 @@ class OpenAlexSource(DataSource):
             )
 
         filter_raw: str | None = kwargs.pop("filter", self.filter)
-        filter_expr: str | None = None
+        base_filter: str | None = None
         if filter_raw is not None:
-            filter_expr = filter_raw.strip()
-            if not filter_expr:
+            base_filter = filter_raw.strip()
+            if not base_filter:
                 raise ValueError("filter must not be blank when provided.")
+        filter_expr = _build_filter_expr(
+            base_filter,
+            since_date=since_date,
+            language=normalized_language,
+        )
 
         sort_raw: str | None = kwargs.pop("sort", self.sort)
         sort_expr: str | None = None
@@ -560,6 +619,7 @@ class OpenAlexSource(DataSource):
             api_key=api_key,
             paged=paged,
             limit=limit,
+            include_authors=include_authors,
             text_mode=text_mode,
             pdf_extractor=pdf_extractor,
             fallback_to_abstract=fallback_to_abstract,
@@ -581,6 +641,7 @@ class OpenAlexSource(DataSource):
         api_key: str | None,
         paged: bool,
         limit: int | None,
+        include_authors: bool,
         text_mode: TextMode,
         pdf_extractor: PdfExtractor | None,
         fallback_to_abstract: bool,
@@ -650,6 +711,7 @@ class OpenAlexSource(DataSource):
                 date=work.date,
                 url=work.url,
                 source_id=work.source_id,
+                authors=list(work.authors) if include_authors else [],
                 doi=work.doi,
                 extra=extra,
                 **text_content.as_dict(),

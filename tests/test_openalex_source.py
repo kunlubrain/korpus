@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import importlib
+import inspect
 from typing import Any
 
 import httpx
@@ -267,6 +268,7 @@ def test_openalex_field_mapping_metadata_and_paged_false_vs_true() -> None:
     assert first.doi == "10.1038/s41586-020-2649-2"
     assert first.body == "We study in OpenAlex data quality in corpora."
     assert first.pages is None
+    assert first.authors == []
     assert first.extra == {
         "authors": ["Alice Researcher", "Bob Scientist"],
         "publication_year": 2024,
@@ -629,7 +631,158 @@ def test_openalex_error_handling_and_parameter_validation(
             source.stream(limit=-1)
         with pytest.raises(ValueError, match="blank"):
             source.stream("   ")
+        with pytest.raises(TypeError, match="query must be"):
+            source.stream(123)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="blank"):
+            source.stream(search="   ")
+        with pytest.raises(TypeError, match="search must be"):
+            source.stream(search=123)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="at most one of 'query' or 'search'"):
+            source.stream("attention", search="thalamus memory")
+        with pytest.raises(ValueError, match="YYYY-MM-DD"):
+            source.stream(since="2024/01/01")
+        with pytest.raises(ValueError, match="blank"):
+            source.stream(since="   ")
+        with pytest.raises(ValueError, match="Invalid since date"):
+            source.stream(since="2023-02-29")
+        with pytest.raises(TypeError, match="since must be"):
+            source.stream(since=20240101)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="blank"):
+            source.stream(language="   ")
+        with pytest.raises(TypeError, match="language must be"):
+            source.stream(language=123)  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="cursor"):
             source.stream(cursor="   ")
         with pytest.raises(TypeError, match="Unexpected keyword"):
             source.stream(unknown_option=True)
+
+
+def test_openalex_unified_since_language_search_and_combined_filters() -> None:
+    """since, language, and search map cleanly to OpenAlex query and filter parameters."""
+    params = inspect.signature(OpenAlexSource.stream).parameters
+    assert "since" in params and params["since"].default is None
+    assert "language" in params and params["language"].default is None
+    assert "limit" in params and params["limit"].default is None
+    assert "search" in params and params["search"].default is None
+    assert "include_authors" in params and params["include_authors"].default is False
+
+    requests_log: list[httpx.Request] = []
+    transport = _build_paginated_transport(requests_log, cursor_pages={"*": WORKS_EMPTY})
+
+    with OpenAlexSource(
+        transport=transport,
+        min_request_interval=0.0,
+        filter="is_oa:true",
+    ) as source:
+        # 1. since as ISO string appends from_publication_date to constructor filter.
+        list(source.stream(since="2024-03-15"))
+        # 2. since as datetime.date + language normalized + per-call filter override.
+        list(
+            source.stream(
+                since=dt.date(2024, 1, 10),
+                language=" EN ",
+                filter="type:article,cited_by_count:>5",
+                search="  thalamus memory  ",
+            )
+        )
+        # 3. search alone without filter.
+        list(source.stream(search="thalamus memory", filter=None))
+
+    assert requests_log[0].url.params["filter"] == "is_oa:true,from_publication_date:2024-03-15"
+    assert "search" not in requests_log[0].url.params
+
+    assert (
+        requests_log[1].url.params["filter"]
+        == "type:article,cited_by_count:>5,from_publication_date:2024-01-10,language:en"
+    )
+    assert requests_log[1].url.params["search"] == "thalamus memory"
+
+    # Overriding constructor filter with filter=None omits the filter param.
+    assert "filter" not in requests_log[2].url.params
+    assert requests_log[2].url.params["search"] == "thalamus memory"
+
+    bare_log: list[httpx.Request] = []
+    bare_transport = _build_paginated_transport(bare_log, cursor_pages={"*": WORKS_EMPTY})
+    with OpenAlexSource(transport=bare_transport, min_request_interval=0.0) as bare_source:
+        list(bare_source.stream(since=" 2024-05-01 "))
+        list(bare_source.stream(language="fr"))
+        list(bare_source.stream(search="thalamus memory", since="2024-01-01", language="de"))
+
+    assert bare_log[0].url.params["filter"] == "from_publication_date:2024-05-01"
+    assert bare_log[1].url.params["filter"] == "language:fr"
+    assert bare_log[2].url.params["filter"] == "from_publication_date:2024-01-01,language:de"
+    assert bare_log[2].url.params["search"] == "thalamus memory"
+
+
+def test_openalex_include_authors_controls_document_authors_population() -> None:
+    """include_authors=False leaves doc.authors=[], while True extracts from authorships."""
+    page_with_edge_authors: dict[str, Any] = {
+        "meta": {"count": 1, "next_cursor": None},
+        "results": [
+            {
+                "id": "https://openalex.org/W9999",
+                "title": "Empty Authorships Work",
+                "authorships": [
+                    "invalid-entry",
+                    {"author": {"display_name": "   "}},
+                    {"author": {}},
+                ],
+            }
+        ],
+    }
+
+    transport = _build_paginated_transport()
+    edge_transport = _build_paginated_transport(cursor_pages={"*": page_with_edge_authors})
+
+    with OpenAlexSource(transport=transport, min_request_interval=0.0, page_size=2) as source:
+        docs_default = list(source.stream())
+        docs_without_authors = list(source.stream(include_authors=False))
+        docs_with_authors = list(source.stream(include_authors=True))
+
+    assert len(docs_default) == 5
+    assert all(doc.authors == [] for doc in docs_default)
+    assert all(doc.authors == [] for doc in docs_without_authors)
+
+    assert docs_with_authors[0].authors == ["Alice Researcher", "Bob Scientist"]
+    assert docs_with_authors[1].authors == ["Carol Theorist"]
+    assert docs_with_authors[2].authors == []
+    assert docs_with_authors[3].authors == []
+    assert docs_with_authors[4].authors == []
+
+    # Mutating doc.authors does not mutate doc.extra["authors"].
+    docs_with_authors[0].authors.append("Mutated Author")
+    assert docs_with_authors[0].extra["authors"] == ["Alice Researcher", "Bob Scientist"]
+
+    with OpenAlexSource(transport=edge_transport, min_request_interval=0.0) as edge_source:
+        edge_docs = list(edge_source.stream(include_authors=True))
+    assert edge_docs[0].authors == []
+
+
+def test_openalex_top_level_korpus_stream_forwards_all_unified_parameters() -> None:
+    """korpus.stream('openalex', ...) forwards since, language, limit, search, include_authors."""
+    requests_log: list[httpx.Request] = []
+    transport = _build_paginated_transport(requests_log)
+
+    docs = list(
+        korpus.stream(
+            "openalex",
+            since="2024-01-01",
+            language="en",
+            limit=2,
+            search="thalamus memory",
+            include_authors=True,
+            source_kwargs={"transport": transport, "min_request_interval": 0.0, "page_size": 5},
+            filter="is_oa:true",
+        )
+    )
+
+    assert len(docs) == 2
+    assert docs[0].authors == ["Alice Researcher", "Bob Scientist"]
+    assert docs[1].authors == ["Carol Theorist"]
+    assert len(requests_log) == 1
+    assert requests_log[0].url.params["search"] == "thalamus memory"
+    assert (
+        requests_log[0].url.params["filter"]
+        == "is_oa:true,from_publication_date:2024-01-01,language:en"
+    )
+    assert requests_log[0].url.params["per-page"] == "2"
