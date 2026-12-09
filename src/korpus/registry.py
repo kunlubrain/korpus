@@ -1,5 +1,6 @@
 """Registry and factory for korpus data sources."""
 
+import datetime as dt
 import inspect
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any, TypeAlias, TypeVar, overload
@@ -201,7 +202,11 @@ def stream(
     query: str | None = None,
     *,
     paged: bool = False,
+    since: str | dt.date | None = None,
+    language: str | None = None,
     limit: int | None = None,
+    search: str | None = None,
+    include_authors: bool = False,
     source_kwargs: Mapping[str, Any] | None = None,
     registry: SourceRegistry | None = None,
     **kwargs: Any,
@@ -213,7 +218,14 @@ def stream(
         query: Optional search or filter query passed to ``source.stream()``.
         paged: When ``False`` (default), populate ``body`` and leave ``pages=None``.
             When ``True``, populate ``pages`` as ``list[str]`` and leave ``body=None``.
+        since: Optional inclusive lower-bound publication date in ``YYYY-MM-DD``
+            ISO format (or a :class:`datetime.date`).
+        language: Optional ISO language code (e.g. ``"en"``) to filter documents
+            when supported by the source.
         limit: Maximum number of documents to yield, or ``None`` for no limit.
+        search: Optional search query string (e.g. ``"thalamus memory"``).
+        include_authors: When ``True``, populate ``Document.authors`` if available;
+            when ``False`` (default), leave ``Document.authors`` empty.
         source_kwargs: Optional keyword arguments forwarded to source instantiation
             (for example ``{"mailto": "you@example.org"}``).
         registry: Optional :class:`SourceRegistry` to resolve ``source_name`` from.
@@ -240,8 +252,23 @@ def stream(
         if registry is None
         else registry.get_source(source_name, **resolved_source_kwargs)
     )
+    stream_kwargs: dict[str, Any] = dict(kwargs)
     try:
-        iterator = source.stream(query, paged=paged, limit=limit, **kwargs)
+        accepted_params: set[str] = set(inspect.signature(source.stream).parameters)
+    except (TypeError, ValueError):
+        accepted_params = set()
+
+    for param_name, value, default in (
+        ("since", since, None),
+        ("language", language, None),
+        ("search", search, None),
+        ("include_authors", include_authors, False),
+    ):
+        if param_name in accepted_params or value is not default:
+            stream_kwargs[param_name] = value
+
+    try:
+        iterator = source.stream(query, paged=paged, limit=limit, **stream_kwargs)
     except BaseException:
         _close_source(source)
         raise

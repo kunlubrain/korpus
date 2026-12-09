@@ -24,6 +24,7 @@ class Document(BaseModel):
     pages: list[str] | None = None
     url: str | None = None
     source_id: str | None = None
+    authors: list[str] = Field(default_factory=list)
     extra: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")

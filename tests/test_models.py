@@ -31,16 +31,38 @@ def test_document_minimal_defaults() -> None:
     assert doc.pages is None
     assert doc.url is None
     assert doc.source_id is None
+    assert doc.authors == []
     assert doc.extra == {}
 
 
-def test_document_extra_default_is_not_shared() -> None:
-    """Each Document instance receives an independent extra metadata dict."""
+def test_document_authors_and_extra_defaults_are_not_shared() -> None:
+    """Each Document instance receives independent authors and extra defaults."""
     first = Document(id="1", title="First")
     second = Document(id="2", title="Second")
+    first.authors.append("Alice Researcher")
     first.extra["tag"] = "a"
 
+    assert second.authors == []
     assert second.extra == {}
+
+
+def test_document_authors_acceptance_and_validation() -> None:
+    """Document accepts list[str] for authors and rejects invalid types."""
+    doc = Document(
+        id="doc-auth",
+        title="Authored Document",
+        authors=["Alice Researcher", "Bob Scientist"],
+    )
+    assert doc.authors == ["Alice Researcher", "Bob Scientist"]
+
+    with pytest.raises(ValidationError):
+        Document(id="bad-auth-1", title="Bad", authors="Alice")  # type: ignore[arg-type]
+
+    with pytest.raises(ValidationError):
+        Document(id="bad-auth-2", title="Bad", authors=None)  # type: ignore[arg-type]
+
+    with pytest.raises(ValidationError):
+        doc.authors = None  # type: ignore[assignment]
 
 
 def test_document_with_body_and_optional_fields() -> None:
@@ -259,6 +281,7 @@ def test_document_json_round_trip() -> None:
         pages=["Page 1"],
         url="https://openalex.org/W42",
         source_id="W42",
+        authors=["Alice Researcher", "Bob Scientist"],
         doi="10.1234/example",
         extra={"cited_by_count": 5},
     )
@@ -269,5 +292,6 @@ def test_document_json_round_trip() -> None:
     assert restored == paper
     assert restored.date == dt.date(2023, 11, 20)
     assert restored.pages == ["Page 1"]
+    assert restored.authors == ["Alice Researcher", "Bob Scientist"]
     assert restored.doi == "10.1234/example"
     assert restored.extra == {"cited_by_count": 5}

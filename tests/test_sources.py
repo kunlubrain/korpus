@@ -1,6 +1,7 @@
 """Unit tests for the DataSource streaming interface and SourceRegistry."""
 
 import datetime as dt
+import inspect
 from collections.abc import Iterator
 from typing import Any
 
@@ -145,6 +146,182 @@ def test_validate_limit_accepts_non_negative_and_rejects_negative() -> None:
 
     with pytest.raises(ValueError, match="non-negative"):
         DataSource.validate_limit(-1)
+
+
+def test_parse_since_accepts_valid_dates_and_rejects_invalid_inputs() -> None:
+    """parse_since validates strict YYYY-MM-DD strings and datetime.date values."""
+    assert DataSource.parse_since(None) is None
+    assert DataSource.parse_since("2024-03-15") == dt.date(2024, 3, 15)
+    assert DataSource.parse_since(" 2024-02-29 ") == dt.date(2024, 2, 29)
+
+    date_obj = dt.date(2025, 1, 20)
+    assert DataSource.parse_since(date_obj) == date_obj
+
+    dt_obj = dt.datetime(2025, 1, 20, 14, 30, tzinfo=dt.UTC)
+    parsed_from_dt = DataSource.parse_since(dt_obj)
+    assert type(parsed_from_dt) is dt.date
+    assert parsed_from_dt == dt.date(2025, 1, 20)
+
+    for invalid in (
+        "",
+        "   ",
+        "20240315",
+        "2024-3-15",
+        "2024-W11-5",
+        "2024-03-15T00:00:00Z",
+        "not-a-date",
+        "2023-02-29",
+        "2024-13-01",
+        "2024-04-31",
+    ):
+        with pytest.raises(ValueError):
+            DataSource.parse_since(invalid)
+
+    with pytest.raises(TypeError, match="since must be"):
+        DataSource.parse_since(20240315)  # type: ignore[arg-type]
+
+
+def test_normalize_language_accepts_codes_and_rejects_invalid_inputs() -> None:
+    """normalize_language trims and lowercases language codes and rejects blanks."""
+    assert DataSource.normalize_language(None) is None
+    assert DataSource.normalize_language("en") == "en"
+    assert DataSource.normalize_language("  EN ") == "en"
+    assert DataSource.normalize_language("en-US") == "en-us"
+
+    for blank in ("", "   "):
+        with pytest.raises(ValueError, match="blank"):
+            DataSource.normalize_language(blank)
+
+    with pytest.raises(TypeError, match="language must be"):
+        DataSource.normalize_language(123)  # type: ignore[arg-type]
+
+
+def test_stream_signatures_and_parameter_forwarding() -> None:
+    """DataSource.stream and korpus.stream expose and forward unified parameters."""
+    base_params = inspect.signature(DataSource.stream).parameters
+    top_params = inspect.signature(korpus.stream).parameters
+    for params in (base_params, top_params):
+        assert "since" in params and params["since"].default is None
+        assert "language" in params and params["language"].default is None
+        assert "limit" in params and params["limit"].default is None
+        assert "search" in params and params["search"].default is None
+        assert "include_authors" in params and params["include_authors"].default is False
+
+    calls: list[dict[str, Any]] = []
+
+    class RecordingSource(DataSource):
+        def stream(
+            self,
+            query: str | None = None,
+            *,
+            paged: bool = False,
+            since: str | dt.date | None = None,
+            language: str | None = None,
+            limit: int | None = None,
+            search: str | None = None,
+            include_authors: bool = False,
+            **kwargs: Any,
+        ) -> Iterator[Document]:
+            calls.append(
+                {
+                    "query": query,
+                    "paged": paged,
+                    "since": since,
+                    "language": language,
+                    "limit": limit,
+                    "search": search,
+                    "include_authors": include_authors,
+                    "kwargs": kwargs,
+                }
+            )
+            authors = ["Alice Researcher"] if include_authors else []
+            yield Document(id="rec-1", title="Recorded Doc", authors=authors)
+
+    registry = SourceRegistry()
+    registry.register_source("recording", RecordingSource)
+
+    default_docs = list(korpus.stream("recording", registry=registry))
+    assert len(default_docs) == 1
+    assert default_docs[0].authors == []
+    assert calls[-1] == {
+        "query": None,
+        "paged": False,
+        "since": None,
+        "language": None,
+        "limit": None,
+        "search": None,
+        "include_authors": False,
+        "kwargs": {},
+    }
+
+    explicit_docs = list(
+        korpus.stream(
+            "recording",
+            "neuroscience",
+            paged=True,
+            since="2024-01-01",
+            language="en",
+            limit=5,
+            search="thalamus memory",
+            include_authors=True,
+            registry=registry,
+            custom_opt="val",
+        )
+    )
+    assert len(explicit_docs) == 1
+    assert explicit_docs[0].authors == ["Alice Researcher"]
+    assert calls[-1] == {
+        "query": "neuroscience",
+        "paged": True,
+        "since": "2024-01-01",
+        "language": "en",
+        "limit": 5,
+        "search": "thalamus memory",
+        "include_authors": True,
+        "kwargs": {"custom_opt": "val"},
+    }
+
+    date_obj = dt.date(2025, 2, 1)
+    list(korpus.stream("recording", since=date_obj, registry=registry))
+    assert calls[-1]["since"] == date_obj
+
+    legacy_calls: list[dict[str, Any]] = []
+
+    class LegacyKwargsSource(DataSource):
+        def stream(
+            self,
+            query: str | None = None,
+            *,
+            paged: bool = False,
+            limit: int | None = None,
+            **kwargs: Any,
+        ) -> Iterator[Document]:
+            legacy_calls.append({"query": query, "paged": paged, "limit": limit, "kwargs": kwargs})
+            yield Document(id="legacy-1", title="Legacy Doc")
+
+    registry.register_source("legacy", LegacyKwargsSource)
+    list(
+        korpus.stream(
+            "legacy",
+            since="2024-05-01",
+            language="en",
+            limit=3,
+            search="memory",
+            include_authors=True,
+            registry=registry,
+        )
+    )
+    assert legacy_calls[-1] == {
+        "query": None,
+        "paged": False,
+        "limit": 3,
+        "kwargs": {
+            "since": "2024-05-01",
+            "language": "en",
+            "search": "memory",
+            "include_authors": True,
+        },
+    }
 
 
 def test_register_list_resolve_and_stream_mock_source_paged_and_unpaged() -> None:
