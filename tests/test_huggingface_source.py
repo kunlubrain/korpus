@@ -11,6 +11,7 @@ import pytest
 
 import korpus
 from korpus import (
+    BookDocument,
     DataSource,
     Document,
     HuggingFaceSource,
@@ -24,8 +25,11 @@ from korpus import (
     list_sources,
 )
 from korpus.sources.huggingface import (
+    COMMON_CORPUS_DATASET,
+    DEFAULT_BOOK_COLLECTION,
     DEFAULT_MIN_REQUEST_INTERVAL,
     DEFAULT_WIKIPEDIA_SNAPSHOT,
+    FINEPDFS_DATASET,
     HUGGINGFACE_API_URL,
     MAX_PAGE_SIZE,
     WIKIPEDIA_DATASET,
@@ -267,19 +271,51 @@ def test_huggingface_registration_exports_and_content_type_validation() -> None:
         assert normalized.content_type == "wikipedia"
         assert normalized.dataset == WIKIPEDIA_DATASET
 
+    with HuggingFaceSource(content_type=" Books ") as books_default:
+        assert books_default.content_type == "books"
+        assert books_default.collection == DEFAULT_BOOK_COLLECTION == "finepdfs"
+        assert books_default.dataset == FINEPDFS_DATASET
+        assert books_default.language is None
+
+    with HuggingFaceSource(content_type="books", collection="common-corpus") as cc_source:
+        assert cc_source.content_type == "books"
+        assert cc_source.collection == "common_corpus"
+        assert cc_source.dataset == COMMON_CORPUS_DATASET
+        assert cc_source.language is None
+
+    with HuggingFaceSource(collection="common_corpus") as inferred_books:
+        assert inferred_books.content_type == "books"
+        assert inferred_books.collection == "common_corpus"
+        assert inferred_books.dataset == COMMON_CORPUS_DATASET
+
+    with HuggingFaceSource(content_type="books", dataset="org/my-books") as custom_books:
+        assert custom_books.content_type == "books"
+        assert custom_books.collection is None
+        assert custom_books.dataset == "org/my-books"
+
     with HuggingFaceSource(dataset="org/custom-notes") as custom_ds:
         assert custom_ds.content_type is None
         assert custom_ds.dataset == "org/custom-notes"
         assert custom_ds.language is None
 
-    for invalid_ct in ("books", "arxiv", "", "   ", 123, None):
+    for invalid_ct in ("arxiv", "", "   ", 123, None):
         with pytest.raises(ValueError, match="Unsupported content_type"):
             HuggingFaceSource(content_type=invalid_ct)  # type: ignore[arg-type]
 
-    with HuggingFaceSource(min_request_interval=0.0) as src, pytest.raises(
-        ValueError, match="Unsupported content_type"
-    ):
-        src.stream(content_type="books")
+    for invalid_col in ("unknown_books", "", "   ", 123):
+        with pytest.raises(ValueError, match="Unsupported book collection"):
+            HuggingFaceSource(content_type="books", collection=invalid_col)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="collection is only supported"):
+        HuggingFaceSource(content_type="wikipedia", collection="finepdfs")
+
+    with HuggingFaceSource(min_request_interval=0.0) as src:
+        with pytest.raises(ValueError, match="Unsupported content_type"):
+            src.stream(content_type="arxiv")
+        with pytest.raises(ValueError, match="Unsupported book collection"):
+            src.stream(content_type="books", collection="unknown")
+        with pytest.raises(ValueError, match="collection is only supported"):
+            src.stream(content_type="wikipedia", collection="finepdfs")
 
 
 def test_huggingface_offset_pagination_rows_and_search() -> None:
@@ -793,4 +829,451 @@ def test_huggingface_error_handling_validation_and_korpus_stream(tmp_path: Any) 
     assert doc.authors == ["Carol Neuro", "Bob Wiki"]
     assert doc.body is None
     assert doc.pages == ["The thalamus is a paired structure in the vertebrate brain."]
+    assert list(tmp_path.iterdir()) == []
+
+
+FINEPDFS_EN_ROWS: list[dict[str, Any]] = [
+    {
+        "row_idx": 0,
+        "row": {
+            "id": "fp-en-1",
+            "title": "Systems Engineering Manual",
+            "text": (
+                "Chapter 1: Architecture Overview.\f"
+                "Chapter 2: Streaming Data Pipelines.\f"
+                "Chapter 3: Fault Tolerance."
+            ),
+            "url": "https://example.org/manuals/systems.pdf",
+            "date": "2024-05-01T10:00:00Z",
+            "language": "eng_Latn",
+            "authors": ["Alice Author", "Bob Engineer"],
+            "isbn": "978-0-12-345678-9",
+            "publisher": "Tech Press",
+            "dump": "CC-MAIN-2024-18",
+            "file_path": "crawl-data/CC-MAIN-2024-18/segments/1.warc.gz",
+            "token_count": 1250,
+        },
+    },
+    {
+        "row_idx": 1,
+        "row": {
+            "id": "fp-en-2",
+            "text": (
+                "Annual government climate report discussing renewable energy grid integration "
+                "and storage."
+            ),
+            "url": "https://example.gov/reports/climate-2024.pdf",
+            "date": "2024-05-10",
+            "language": "eng_Latn",
+            "dump": "CC-MAIN-2024-22",
+            "token_count": 900,
+        },
+    },
+]
+
+FINEPDFS_FR_ROWS: list[dict[str, Any]] = [
+    {
+        "row_idx": 0,
+        "row": {
+            "id": "fp-fr-1",
+            "title": "Manuel Technique des Réseaux",
+            "text": "Première page du manuel.\fDeuxième page sur les protocoles.",
+            "url": "https://example.fr/docs/manuel.pdf",
+            "date": "2024-06-01",
+            "language": "fra_Latn",
+            "authors": ["Claire Réseau"],
+            "publisher": "Éditions Techniques",
+        },
+    }
+]
+
+COMMON_CORPUS_ROWS: list[dict[str, Any]] = [
+    {
+        "row_idx": 0,
+        "row": {
+            "identifier": "cc-1",
+            "title": "On the Origin of Species",
+            "chunks": [
+                "Chapter I. Variation under Domestication.",
+                "Chapter II. Variation under Nature.",
+                "Chapter III. Struggle for Existence.",
+            ],
+            "date": "1859",
+            "language": "English",
+            "creator": "Biodiversity Heritage Library",
+            "publisher": "John Murray",
+            "isbn": "978-0-00-000001-1",
+            "collection": "OpenBooks",
+            "open_type": "public_domain",
+            "license": "CC0",
+            "word_count": 150000,
+        },
+    },
+    {
+        "row_idx": 1,
+        "row": {
+            "identifier": "cc-2",
+            "title": "Les Misérables",
+            "pages": [
+                "Livre premier: Un juste.",
+                "Livre deuxième: La chute.",
+            ],
+            "date": 1862,
+            "language": "French",
+            "creator": ["Victor Hugo"],
+            "publisher": "A. Lacroix",
+            "collection": "French-PD-Books",
+            "open_type": "public_domain",
+            "license": "PD",
+        },
+    },
+    {
+        "row_idx": 2,
+        "row": {
+            "identifier": "cc-3",
+            "title": "Relativity: The Special and General Theory",
+            "text": (
+                "Part I: The Special Theory of Relativity.\n\n"
+                "Part II: The General Theory of Relativity."
+            ),
+            "date": "1920-05-01",
+            "language": "en",
+            "authors": ["Albert Einstein"],
+            "publisher": "Methuen & Co.",
+        },
+    },
+]
+
+
+def _build_books_mock_transport(
+    requests_log: list[httpx.Request] | None = None,
+    *,
+    extra_datasets: dict[tuple[str, str, str], list[dict[str, Any]]] | None = None,
+    extra_splits: dict[str, list[dict[str, str]]] | None = None,
+    features_by_key: dict[tuple[str, str, str], list[dict[str, Any]]] | None = None,
+) -> httpx.MockTransport:
+    datasets: dict[tuple[str, str, str], list[dict[str, Any]]] = {
+        (FINEPDFS_DATASET, "eng_Latn", "train"): FINEPDFS_EN_ROWS,
+        (FINEPDFS_DATASET, "fra_Latn", "train"): FINEPDFS_FR_ROWS,
+        (COMMON_CORPUS_DATASET, "default", "train"): COMMON_CORPUS_ROWS,
+    }
+    if extra_datasets:
+        datasets.update(extra_datasets)
+
+    splits_by_dataset: dict[str, list[dict[str, str]]] = {
+        FINEPDFS_DATASET: [
+            {"dataset": FINEPDFS_DATASET, "config": "eng_Latn", "split": "train"},
+            {"dataset": FINEPDFS_DATASET, "config": "fra_Latn", "split": "train"},
+        ],
+        COMMON_CORPUS_DATASET: [
+            {"dataset": COMMON_CORPUS_DATASET, "config": "default", "split": "train"},
+        ],
+    }
+    if extra_splits:
+        splits_by_dataset.update(extra_splits)
+
+    def _matches_query(entry: dict[str, Any], needle: str) -> bool:
+        row = entry["row"]
+        if needle in str(row.get("title", "")).lower():
+            return True
+        if needle in str(row.get("text", "")).lower():
+            return True
+        for field in ("pages", "chunks"):
+            seq = row.get(field)
+            if isinstance(seq, list) and any(needle in str(item).lower() for item in seq):
+                return True
+        return False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if requests_log is not None:
+            requests_log.append(request)
+
+        path = request.url.path
+        params = request.url.params
+        dataset = params.get("dataset", "")
+
+        if path == "/splits":
+            if dataset not in splits_by_dataset:
+                return httpx.Response(404, json={"error": f"Dataset {dataset} not found"})
+            return httpx.Response(
+                200,
+                json={"splits": splits_by_dataset[dataset], "pending": [], "failed": []},
+            )
+
+        config = params.get("config", "")
+        split = params.get("split", "")
+        key = (dataset, config, split)
+        all_rows = datasets.get(key, [])
+
+        if path == "/search":
+            needle = params.get("query", "").strip().lower()
+            matched = [entry for entry in all_rows if _matches_query(entry, needle)]
+        elif path == "/rows":
+            matched = list(all_rows)
+        else:
+            return httpx.Response(404, json={"error": f"Unknown endpoint {path}"})
+
+        offset = int(params.get("offset", "0"))
+        length = int(params.get("length", "20"))
+        batch = matched[offset : offset + length]
+        payload: dict[str, Any] = {
+            "rows": batch,
+            "num_rows_total": len(matched),
+            "num_rows_per_page": length,
+            "partial": False,
+        }
+        if features_by_key and key in features_by_key:
+            payload["features"] = features_by_key[key]
+        return httpx.Response(200, json=payload)
+
+    return httpx.MockTransport(handler)
+
+
+def test_huggingface_books_finepdfs_streaming_and_page_inspection(tmp_path: Any) -> None:
+    """Streams finepdfs lazily as BookDocument with ISO/script language mapping and paging."""
+    requests_log: list[httpx.Request] = []
+    transport = _build_books_mock_transport(requests_log)
+
+    # Default books preset routes to HuggingFaceFW/finepdfs and remains lazy until iterated.
+    lazy_iter = korpus.stream(
+        "huggingface",
+        content_type="books",
+        language="en",
+        paged=True,
+        limit=1,
+        include_authors=True,
+        source_kwargs={"transport": transport, "min_request_interval": 0.0, "page_size": 10},
+    )
+    assert len(requests_log) == 0
+
+    books = list(lazy_iter)
+    assert len(books) == 1
+    assert [req.url.path for req in requests_log] == ["/splits", "/rows"]
+    assert requests_log[1].url.params["dataset"] == FINEPDFS_DATASET
+    assert requests_log[1].url.params["config"] == "eng_Latn"
+    assert requests_log[1].url.params["length"] == "1"
+
+    book = books[0]
+    assert isinstance(book, BookDocument)
+    assert book.id == f"huggingface:{FINEPDFS_DATASET}:eng_Latn:fp-en-1"
+    assert book.source_id == "fp-en-1"
+    assert book.title == "Systems Engineering Manual"
+    assert book.date == dt.datetime(2024, 5, 1, 10, 0, tzinfo=dt.UTC)
+    assert book.url == "https://example.org/manuals/systems.pdf"
+    assert book.language == "eng_latn"
+    assert book.isbn == "978-0-12-345678-9"
+    assert book.publisher == "Tech Press"
+    assert book.dataset == FINEPDFS_DATASET
+    assert book.authors == ["Alice Author", "Bob Engineer"]
+    assert book.body is None
+    assert book.pages == [
+        "Chapter 1: Architecture Overview.",
+        "Chapter 2: Streaming Data Pipelines.",
+        "Chapter 3: Fault Tolerance.",
+    ]
+    # Consumer can read 1 book and slice the first 2 pages cleanly.
+    assert book.pages[:2] == [
+        "Chapter 1: Architecture Overview.",
+        "Chapter 2: Streaming Data Pipelines.",
+    ]
+    assert book.extra["dump"] == "CC-MAIN-2024-18"
+    assert book.extra["token_count"] == 1250
+    assert book.extra["collection"] == "finepdfs"
+    assert list(tmp_path.iterdir()) == []
+
+    # Unpaged mode yields body=str, pages=None, and include_authors=False leaves authors=[].
+    unpaged = list(
+        korpus.stream(
+            "huggingface",
+            content_type="books",
+            collection="finepdfs",
+            language="EN",
+            paged=False,
+            source_kwargs={"transport": transport, "min_request_interval": 0.0},
+        )
+    )
+    assert len(unpaged) == 2
+    assert all(isinstance(item, BookDocument) for item in unpaged)
+    assert unpaged[0].body is not None and "Chapter 2:" in unpaged[0].body
+    assert unpaged[0].pages is None
+    assert unpaged[0].authors == []
+    assert unpaged[1].title == "Book fp-en-2"
+    assert unpaged[1].body is not None and "climate report" in unpaged[1].body
+
+    # Single text string splits cleanly into bounded pages when text_page_size is set.
+    chunked = list(
+        korpus.stream(
+            "huggingface",
+            content_type="books",
+            collection="finepdfs",
+            language="eng_Latn",
+            paged=True,
+            since="2024-05-05",
+            text_page_size=35,
+            source_kwargs={"transport": transport, "min_request_interval": 0.0},
+        )
+    )
+    assert [doc.source_id for doc in chunked] == ["fp-en-2"]
+    assert chunked[0].body is None
+    assert chunked[0].pages is not None
+    assert len(chunked[0].pages) >= 2
+    assert all(len(p) <= 35 for p in chunked[0].pages)
+
+    # ISO 639-1 / ISO 639-3 / script mapping selects fra_Latn; absent language returns [].
+    fr_books = list(
+        korpus.stream(
+            "huggingface",
+            content_type="books",
+            collection="finepdfs",
+            language="fra",
+            paged=True,
+            source_kwargs={"transport": transport, "min_request_interval": 0.0},
+        )
+    )
+    assert len(fr_books) == 1
+    assert isinstance(fr_books[0], BookDocument)
+    assert fr_books[0].language == "fra_latn"
+    assert fr_books[0].pages == [
+        "Première page du manuel.",
+        "Deuxième page sur les protocoles.",
+    ]
+
+    es_books = list(
+        korpus.stream(
+            "huggingface",
+            content_type="books",
+            collection="finepdfs",
+            language="es",
+            source_kwargs={"transport": transport, "min_request_interval": 0.0},
+        )
+    )
+    assert es_books == []
+
+
+def test_huggingface_books_common_corpus_filters_and_schemas(tmp_path: Any) -> None:
+    """Supports Common Corpus schema, page/chunk preservation, language, since, and search."""
+    requests_log: list[httpx.Request] = []
+    undated_books = [
+        {
+            "row_idx": 0,
+            "row": {
+                "id": "ub-1",
+                "title": "Undated Book",
+                "text": "Content without any date metadata.",
+                "metadata": {
+                    "isbn": "978-1-23-456789-7",
+                    "publisher": "Archive Press",
+                },
+            },
+        }
+    ]
+    transport = _build_books_mock_transport(
+        requests_log,
+        extra_datasets={
+            ("org/undated-books", "default", "train"): undated_books,
+        },
+        extra_splits={
+            "org/undated-books": [
+                {"dataset": "org/undated-books", "config": "default", "split": "train"},
+            ],
+        },
+        features_by_key={
+            ("org/undated-books", "default", "train"): [
+                {"feature_idx": 0, "name": "id"},
+                {"feature_idx": 1, "name": "title"},
+                {"feature_idx": 2, "name": "text"},
+            ],
+        },
+    )
+
+    with HuggingFaceSource(
+        content_type="books",
+        collection="common_corpus",
+        transport=transport,
+        min_request_interval=0.0,
+        page_size=2,
+    ) as source:
+        # Without language filter, yields all multilingual books.
+        unpaged = list(source.stream(paged=False, include_authors=True))
+        paged = list(source.stream(paged=True, include_authors=True))
+
+        assert [doc.source_id for doc in unpaged] == ["cc-1", "cc-2", "cc-3"]
+        assert all(isinstance(doc, BookDocument) for doc in unpaged)
+        assert all(isinstance(doc, BookDocument) for doc in paged)
+
+        # Row 0: chunks preserved when paged=True, joined when paged=False.
+        assert unpaged[0].body == (
+            "Chapter I. Variation under Domestication.\n\n"
+            "Chapter II. Variation under Nature.\n\n"
+            "Chapter III. Struggle for Existence."
+        )
+        assert unpaged[0].pages is None
+        assert paged[0].body is None
+        assert isinstance(paged[0], BookDocument)
+        assert isinstance(paged[1], BookDocument)
+        assert paged[0].pages == [
+            "Chapter I. Variation under Domestication.",
+            "Chapter II. Variation under Nature.",
+            "Chapter III. Struggle for Existence.",
+        ]
+        assert paged[0].date == dt.date(1859, 1, 1)
+        assert paged[0].language == "en"
+        assert paged[0].isbn == "978-0-00-000001-1"
+        assert paged[0].publisher == "John Murray"
+        assert paged[0].dataset == COMMON_CORPUS_DATASET
+        assert paged[0].authors == ["Biodiversity Heritage Library"]
+        assert paged[0].extra["collection"] == "OpenBooks"
+        assert paged[0].extra["open_type"] == "public_domain"
+        assert paged[0].extra["license"] == "CC0"
+        assert paged[0].extra["word_count"] == 150000
+
+        # Row 1: pages preserved, integer year parsed, French normalized to 'fr'.
+        assert paged[1].date == dt.date(1862, 1, 1)
+        assert paged[1].language == "fr"
+        assert paged[1].authors == ["Victor Hugo"]
+        assert paged[1].pages == ["Livre premier: Un juste.", "Livre deuxième: La chute."]
+
+        # include_authors=False leaves authors empty across all Common Corpus rows.
+        assert all(doc.authors == [] for doc in source.stream(include_authors=False))
+
+        # Language column filtering matches normalized names/codes consistently.
+        en_only = list(source.stream(language="en"))
+        assert [doc.source_id for doc in en_only] == ["cc-1", "cc-3"]
+
+        fr_only = list(source.stream(language="fra"))
+        assert [doc.source_id for doc in fr_only] == ["cc-2"]
+
+        # since filters by year/ISO date and respects empty future bounds.
+        modern = list(source.stream(since="1900-01-01"))
+        assert [doc.source_id for doc in modern] == ["cc-3"]
+        assert list(source.stream(since="2025-01-01")) == []
+
+        # search filters across both body and pages while respecting limit.
+        for is_paged in (False, True):
+            matched = list(
+                source.stream(
+                    paged=is_paged,
+                    search=r"Domestication|Special\s+Theory",
+                    limit=1,
+                )
+            )
+            assert [doc.source_id for doc in matched] == ["cc-1"]
+
+        # query routes to Datasets Server /search endpoint.
+        requests_log.clear()
+        queried = list(source.stream("chute", paged=True))
+        assert [doc.source_id for doc in queried] == ["cc-2"]
+        assert any(req.url.path == "/search" for req in requests_log)
+
+        # Switching to custom books dataset with nested metadata and no dates.
+        nested_docs = list(source.stream(dataset="org/undated-books"))
+        assert len(nested_docs) == 1
+        assert isinstance(nested_docs[0], BookDocument)
+        assert nested_docs[0].isbn == "978-1-23-456789-7"
+        assert nested_docs[0].publisher == "Archive Press"
+        assert nested_docs[0].dataset == "org/undated-books"
+
+        # since on an undated book dataset returns empty_stream().
+        assert list(source.stream(dataset="org/undated-books", since="2024-01-01")) == []
+
     assert list(tmp_path.iterdir()) == []

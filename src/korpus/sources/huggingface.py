@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -16,16 +17,20 @@ import httpx
 from korpus.base import DataSource
 from korpus.exceptions import SourceFetchError
 from korpus.http import HttpClient, RateLimiter
-from korpus.models import Document, WikipediaDocument
+from korpus.models import BookDocument, Document, WikipediaDocument
 from korpus.pagination import paginate_offset
 from korpus.registry import register_source
 from korpus.text import filter_documents_by_search, format_text
 
-ContentType = Literal["wikipedia"]
+ContentType = Literal["wikipedia", "books"]
+BookCollection = Literal["finepdfs", "common_corpus"]
 
 HUGGINGFACE_API_URL = "https://datasets-server.huggingface.co"
 WIKIPEDIA_DATASET = "wikimedia/wikipedia"
+FINEPDFS_DATASET = "HuggingFaceFW/finepdfs"
+COMMON_CORPUS_DATASET = "PleIAs/common_corpus"
 DEFAULT_CONTENT_TYPE: ContentType = "wikipedia"
+DEFAULT_BOOK_COLLECTION: BookCollection = "finepdfs"
 DEFAULT_LANGUAGE = "en"
 DEFAULT_WIKIPEDIA_SNAPSHOT = "20231101"
 DEFAULT_SPLIT = "train"
@@ -37,15 +42,34 @@ DEFAULT_BACKOFF_FACTOR = 0.5
 DEFAULT_MAX_BACKOFF = 60.0
 DEFAULT_JITTER = 0.0
 
+_BOOK_COLLECTION_DATASETS: dict[BookCollection, str] = {
+    "finepdfs": FINEPDFS_DATASET,
+    "common_corpus": COMMON_CORPUS_DATASET,
+}
+_BOOK_COLLECTION_ALIASES: dict[str, BookCollection] = {
+    "finepdfs": "finepdfs",
+    "fine_pdfs": "finepdfs",
+    "common_corpus": "common_corpus",
+    "commoncorpus": "common_corpus",
+}
+_BOOK_DATASET_TO_COLLECTION: dict[str, BookCollection] = {
+    FINEPDFS_DATASET: "finepdfs",
+    COMMON_CORPUS_DATASET: "common_corpus",
+}
+
 _DATE_FIELD_CANDIDATES: tuple[str, ...] = (
     "date",
-    "timestamp",
-    "published",
+    "crawl_date",
     "publication_date",
+    "published",
     "published_at",
+    "timestamp",
     "created_at",
     "updated_at",
     "last_modified",
+    "issued",
+    "year",
+    "publication_year",
 )
 _TEXT_FIELD_CANDIDATES: tuple[str, ...] = (
     "text",
@@ -56,10 +80,58 @@ _TEXT_FIELD_CANDIDATES: tuple[str, ...] = (
     "article",
     "markdown",
 )
-_TITLE_FIELD_CANDIDATES: tuple[str, ...] = ("title", "name", "heading")
-_ID_FIELD_CANDIDATES: tuple[str, ...] = ("page_id", "pageid", "id", "doc_id", "document_id")
-_URL_FIELD_CANDIDATES: tuple[str, ...] = ("url", "fullurl", "canonicalurl", "link")
-_LANGUAGE_FIELD_CANDIDATES: tuple[str, ...] = ("language", "lang", "locale")
+_PAGE_LIST_FIELD_CANDIDATES: tuple[str, ...] = ("pages", "page_texts", "chunks")
+_TITLE_FIELD_CANDIDATES: tuple[str, ...] = (
+    "title",
+    "book_title",
+    "document_title",
+    "name",
+    "heading",
+)
+_WIKI_ID_FIELD_CANDIDATES: tuple[str, ...] = (
+    "page_id",
+    "pageid",
+    "id",
+    "doc_id",
+    "document_id",
+)
+_GENERIC_ID_FIELD_CANDIDATES: tuple[str, ...] = (
+    "id",
+    "doc_id",
+    "document_id",
+    "identifier",
+    "book_id",
+    "record_id",
+    "page_id",
+    "pageid",
+)
+_URL_FIELD_CANDIDATES: tuple[str, ...] = (
+    "url",
+    "fullurl",
+    "canonicalurl",
+    "link",
+    "pdf_url",
+    "source_url",
+)
+_LANGUAGE_FIELD_CANDIDATES: tuple[str, ...] = ("language", "lang", "locale", "languages")
+_ISBN_FIELD_CANDIDATES: tuple[str, ...] = ("isbn", "isbn13", "isbn_13", "isbn10", "isbn_10")
+_PUBLISHER_FIELD_CANDIDATES: tuple[str, ...] = (
+    "publisher",
+    "publishers",
+    "imprint",
+    "publishing_house",
+)
+_BOOK_EXTRA_FIELDS: tuple[str, ...] = (
+    "collection",
+    "open_type",
+    "license",
+    "dump",
+    "file_path",
+    "token_count",
+    "word_count",
+    "page_count",
+    "edition",
+)
 _AUTHOR_FIELD_CANDIDATES: tuple[str, ...] = (
     "authors",
     "author",
@@ -69,6 +141,130 @@ _AUTHOR_FIELD_CANDIDATES: tuple[str, ...] = (
     "creator",
     "user",
 )
+
+# ISO 639-1 <-> ISO 639-3 / 639-2B mappings for multilingual config and column matching.
+_ISO_639_1_TO_3: dict[str, tuple[str, ...]] = {
+    "ar": ("ara",),
+    "bg": ("bul",),
+    "bn": ("ben",),
+    "ca": ("cat",),
+    "cs": ("ces", "cze"),
+    "cy": ("cym", "wel"),
+    "da": ("dan",),
+    "de": ("deu", "ger"),
+    "el": ("ell", "gre"),
+    "en": ("eng",),
+    "es": ("spa",),
+    "et": ("est",),
+    "eu": ("eus", "baq"),
+    "fa": ("fas", "per"),
+    "fi": ("fin",),
+    "fr": ("fra", "fre"),
+    "ga": ("gle",),
+    "gl": ("glg",),
+    "he": ("heb",),
+    "hi": ("hin",),
+    "hr": ("hrv",),
+    "hu": ("hun",),
+    "hy": ("hye", "arm"),
+    "id": ("ind",),
+    "is": ("isl", "ice"),
+    "it": ("ita",),
+    "ja": ("jpn",),
+    "ka": ("kat", "geo"),
+    "ko": ("kor",),
+    "la": ("lat",),
+    "lt": ("lit",),
+    "lv": ("lav",),
+    "mk": ("mkd", "mac"),
+    "ml": ("mal",),
+    "mr": ("mar",),
+    "ms": ("msa", "may"),
+    "nb": ("nob",),
+    "nl": ("nld", "dut"),
+    "nn": ("nno",),
+    "no": ("nor",),
+    "pl": ("pol",),
+    "pt": ("por",),
+    "ro": ("ron", "rum"),
+    "ru": ("rus",),
+    "sk": ("slk", "slo"),
+    "sl": ("slv",),
+    "sq": ("sqi", "alb"),
+    "sr": ("srp",),
+    "sv": ("swe",),
+    "ta": ("tam",),
+    "te": ("tel",),
+    "th": ("tha",),
+    "tr": ("tur",),
+    "uk": ("ukr",),
+    "ur": ("urd",),
+    "vi": ("vie",),
+    "zh": ("zho", "chi"),
+}
+_ISO_639_3_TO_1: dict[str, str] = {
+    iso3: iso1 for iso1, iso3_codes in _ISO_639_1_TO_3.items() for iso3 in iso3_codes
+}
+_LANGUAGE_NAME_TO_ISO1: dict[str, str] = {
+    "arabic": "ar",
+    "bulgarian": "bg",
+    "bengali": "bn",
+    "catalan": "ca",
+    "czech": "cs",
+    "welsh": "cy",
+    "danish": "da",
+    "german": "de",
+    "greek": "el",
+    "english": "en",
+    "spanish": "es",
+    "estonian": "et",
+    "basque": "eu",
+    "persian": "fa",
+    "finnish": "fi",
+    "french": "fr",
+    "irish": "ga",
+    "galician": "gl",
+    "hebrew": "he",
+    "hindi": "hi",
+    "croatian": "hr",
+    "hungarian": "hu",
+    "armenian": "hy",
+    "indonesian": "id",
+    "icelandic": "is",
+    "italian": "it",
+    "japanese": "ja",
+    "georgian": "ka",
+    "korean": "ko",
+    "latin": "la",
+    "lithuanian": "lt",
+    "latvian": "lv",
+    "macedonian": "mk",
+    "malayalam": "ml",
+    "marathi": "mr",
+    "malay": "ms",
+    "dutch": "nl",
+    "norwegian": "no",
+    "polish": "pl",
+    "portuguese": "pt",
+    "romanian": "ro",
+    "russian": "ru",
+    "slovak": "sk",
+    "slovenian": "sl",
+    "albanian": "sq",
+    "serbian": "sr",
+    "swedish": "sv",
+    "tamil": "ta",
+    "telugu": "te",
+    "thai": "th",
+    "turkish": "tr",
+    "ukrainian": "uk",
+    "urdu": "ur",
+    "vietnamese": "vi",
+    "chinese": "zh",
+}
+_SCRIPT_CONFIG_RE = re.compile(r"^([a-zA-Z]{2,3})_([a-zA-Z]{4})$")
+_ISO_YEAR_RE = re.compile(r"^\d{4}$")
+_ISO_YEAR_MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
 
 
 class _UnsetType(Enum):
@@ -91,6 +287,8 @@ class _ParsedRow:
     row_language: str | None
     page_id: int | None
     revision_id: int | None
+    isbn: str | None
+    publisher: str | None
     text: str | None
     pages: list[str] | None
     authors: tuple[str, ...]
@@ -152,14 +350,30 @@ def _parse_optional_int(value: object) -> int | None:
 def _validate_content_type(content_type: object) -> ContentType:
     if not isinstance(content_type, str):
         raise ValueError(
-            f"Unsupported content_type {content_type!r}; expected 'wikipedia'."
+            f"Unsupported content_type {content_type!r}; expected 'wikipedia' or 'books'."
         )
     cleaned = content_type.strip().lower()
-    if cleaned != "wikipedia":
+    if cleaned == "wikipedia":
+        return "wikipedia"
+    if cleaned == "books":
+        return "books"
+    raise ValueError(
+        f"Unsupported content_type {content_type!r}; expected 'wikipedia' or 'books'."
+    )
+
+
+def _validate_book_collection(collection: object) -> BookCollection:
+    if not isinstance(collection, str):
         raise ValueError(
-            f"Unsupported content_type {content_type!r}; expected 'wikipedia'."
+            f"Unsupported book collection {collection!r}; expected 'finepdfs' or 'common_corpus'."
         )
-    return "wikipedia"
+    normalized = collection.strip().lower().replace("-", "_").replace(" ", "_")
+    resolved = _BOOK_COLLECTION_ALIASES.get(normalized)
+    if resolved is None:
+        raise ValueError(
+            f"Unsupported book collection {collection!r}; expected 'finepdfs' or 'common_corpus'."
+        )
+    return resolved
 
 
 def _parse_hf_date(raw: object) -> dt.date | dt.datetime | None:
@@ -167,9 +381,21 @@ def _parse_hf_date(raw: object) -> dt.date | dt.datetime | None:
         return raw
     if isinstance(raw, dt.date):
         return raw
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        if 1 <= raw <= 9999:
+            return dt.date(raw, 1, 1)
+        return None
     cleaned = _clean_optional_str(raw)
     if cleaned is None:
         return None
+    if _ISO_YEAR_RE.fullmatch(cleaned):
+        year = int(cleaned)
+        return dt.date(year, 1, 1) if 1 <= year <= 9999 else None
+    if _ISO_YEAR_MONTH_RE.fullmatch(cleaned):
+        try:
+            return dt.date.fromisoformat(f"{cleaned}-01")
+        except ValueError:
+            return None
     normalized = f"{cleaned[:-1]}+00:00" if cleaned.endswith("Z") else cleaned
     try:
         if "T" in normalized or " " in normalized:
@@ -184,14 +410,33 @@ def _fallback_wikipedia_url(language: str, title: str) -> str:
     return f"https://{language}.wikipedia.org/wiki/{slug}"
 
 
-def _config_matches_language(config: str, language: str) -> bool:
-    lowered = config.strip().lower()
-    return (
-        lowered == language
-        or lowered.endswith(f".{language}")
-        or lowered.endswith(f"-{language}")
-        or lowered.endswith(f"_{language}")
-    )
+def _normalize_language_value(raw: str) -> str:
+    cleaned = raw.strip().lower()
+    return _LANGUAGE_NAME_TO_ISO1.get(cleaned, cleaned)
+
+
+def _parse_language_tag(tag: str) -> tuple[str, str | None]:
+    normalized = _normalize_language_value(tag)
+    parts = re.split(r"[-_]", normalized)
+    base = _ISO_639_3_TO_1.get(parts[0], parts[0])
+    script: str | None = None
+    if len(parts) > 1 and len(parts[1]) == 4 and parts[1].isalpha():
+        script = parts[1]
+    return base, script
+
+
+def _languages_match(candidate: str, target: str) -> bool:
+    cand_norm = _normalize_language_value(candidate)
+    targ_norm = _normalize_language_value(target)
+    if cand_norm == targ_norm:
+        return True
+    cand_base, cand_script = _parse_language_tag(cand_norm)
+    targ_base, targ_script = _parse_language_tag(targ_norm)
+    if cand_base != targ_base:
+        return False
+    if targ_script is not None and cand_script is not None:
+        return cand_script == targ_script
+    return True
 
 
 def _infer_language_from_config(config: str) -> str | None:
@@ -200,7 +445,28 @@ def _infer_language_from_config(config: str) -> str | None:
         _, _, suffix = stripped.rpartition(".")
         if suffix.replace("-", "").replace("_", "").isalpha() and 2 <= len(suffix) <= 12:
             return suffix.lower()
+    if _SCRIPT_CONFIG_RE.fullmatch(stripped):
+        return stripped.lower()
+    lowered = stripped.lower()
+    if lowered in _ISO_639_1_TO_3 or lowered in _ISO_639_3_TO_1:
+        return lowered
     return None
+
+
+def _config_matches_language(config: str, language: str) -> bool:
+    lowered = config.strip().lower()
+    target = _normalize_language_value(language)
+    if (
+        lowered == target
+        or lowered.endswith(f".{target}")
+        or lowered.endswith(f"-{target}")
+        or lowered.endswith(f"_{target}")
+    ):
+        return True
+    inferred = _infer_language_from_config(config)
+    if inferred is not None:
+        return _languages_match(inferred, target)
+    return False
 
 
 def _extract_error_detail(payload: Mapping[str, Any]) -> str | None:
@@ -289,9 +555,16 @@ def _select_config_and_split(
         if language is not None:
             lang_configs = [cfg for cfg in all_configs if _config_matches_language(cfg, language)]
             if lang_configs:
-                # Pick highest lexicographical config (e.g. latest YYYYMMDD.<lang> snapshot).
-                chosen_config = sorted(lang_configs, reverse=True)[0]
-            elif is_wikipedia:
+                target_lang = _normalize_language_value(language)
+                exact_matches = [cfg for cfg in lang_configs if cfg.strip().lower() == target_lang]
+                # Prefer exact match; otherwise pick highest lexicographical config
+                # (e.g. latest YYYYMMDD.<lang> snapshot).
+                chosen_config = (
+                    exact_matches[0] if exact_matches else sorted(lang_configs, reverse=True)[0]
+                )
+            elif is_wikipedia or all(
+                _infer_language_from_config(cfg) is not None for cfg in all_configs
+            ):
                 return None
 
         if not chosen_config:
@@ -380,6 +653,22 @@ def _extract_raw_rows(
     return rows, _extract_feature_names(payload)
 
 
+def _row_mappings(row: Mapping[str, Any]) -> tuple[Mapping[str, Any], ...]:
+    metadata = row.get("metadata")
+    return (row, metadata) if isinstance(metadata, Mapping) else (row,)
+
+
+def _lookup_row_field(
+    row: Mapping[str, Any],
+    candidates: Sequence[str],
+) -> tuple[str | None, Any]:
+    for mapping in _row_mappings(row):
+        for field in candidates:
+            if field in mapping and mapping[field] is not None:
+                return field, mapping[field]
+    return None, None
+
+
 def _extract_authors(row: Mapping[str, Any]) -> tuple[str, ...]:
     authors: list[str] = []
     seen: set[str] = set()
@@ -390,42 +679,108 @@ def _extract_authors(row: Mapping[str, Any]) -> tuple[str, ...]:
             seen.add(cleaned)
             authors.append(cleaned)
 
-    for field in _AUTHOR_FIELD_CANDIDATES:
-        value = row.get(field)
-        if value is None:
-            continue
-        if isinstance(value, str):
-            _add(value)
-        elif isinstance(value, Sequence) and not isinstance(value, bytes):
-            for item in value:
-                if isinstance(item, str):
-                    _add(item)
-                elif isinstance(item, Mapping):
-                    _add(
-                        item.get("name")
-                        or item.get("display_name")
-                        or item.get("user")
-                        or item.get("username")
-                    )
-        elif isinstance(value, Mapping):
-            _add(value.get("name") or value.get("display_name") or value.get("user"))
+    for mapping in _row_mappings(row):
+        for field in _AUTHOR_FIELD_CANDIDATES:
+            value = mapping.get(field)
+            if value is None:
+                continue
+            if isinstance(value, str):
+                _add(value)
+            elif isinstance(value, Sequence) and not isinstance(value, bytes):
+                for item in value:
+                    if isinstance(item, str):
+                        _add(item)
+                    elif isinstance(item, Mapping):
+                        _add(
+                            item.get("name")
+                            or item.get("display_name")
+                            or item.get("user")
+                            or item.get("username")
+                        )
+            elif isinstance(value, Mapping):
+                _add(value.get("name") or value.get("display_name") or value.get("user"))
 
     return tuple(authors)
 
 
 def _extract_row_language(row: Mapping[str, Any]) -> str | None:
-    for field in _LANGUAGE_FIELD_CANDIDATES:
-        raw = _clean_optional_str(row.get(field))
-        if raw is not None:
-            return DataSource.normalize_language(raw)
+    for mapping in _row_mappings(row):
+        for field in _LANGUAGE_FIELD_CANDIDATES:
+            value = mapping.get(field)
+            if isinstance(value, str):
+                cleaned = value.strip()
+                if cleaned:
+                    return _normalize_language_value(cleaned)
+            elif isinstance(value, Sequence) and not isinstance(value, bytes):
+                for item in value:
+                    cleaned_item = _clean_optional_str(item)
+                    if cleaned_item is not None:
+                        return _normalize_language_value(cleaned_item)
+    return None
+
+
+def _extract_isbn(row: Mapping[str, Any]) -> str | None:
+    _, value = _lookup_row_field(row, _ISBN_FIELD_CANDIDATES)
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return _clean_optional_str(value)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, Sequence) and not isinstance(value, bytes):
+        for item in value:
+            if isinstance(item, str):
+                cleaned = _clean_optional_str(item)
+                if cleaned is not None:
+                    return cleaned
+            elif isinstance(item, int) and not isinstance(item, bool):
+                return str(item)
+    return None
+
+
+def _extract_publisher(row: Mapping[str, Any]) -> str | None:
+    _, value = _lookup_row_field(row, _PUBLISHER_FIELD_CANDIDATES)
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = _normalize_whitespace(_clean_optional_str(value))
+        return cleaned or None
+    if isinstance(value, Mapping):
+        raw = value.get("name") or value.get("title") or value.get("display_name")
+        cleaned = _normalize_whitespace(_clean_optional_str(raw))
+        return cleaned or None
+    if isinstance(value, Sequence) and not isinstance(value, bytes):
+        names: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            raw_item = (
+                item.get("name") or item.get("title") or item.get("display_name")
+                if isinstance(item, Mapping)
+                else item
+            )
+            cleaned = _normalize_whitespace(_clean_optional_str(raw_item))
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                names.append(cleaned)
+        return ", ".join(names) if names else None
     return None
 
 
 def _extract_row_text(row: Mapping[str, Any]) -> tuple[str | None, list[str] | None]:
-    raw_pages = row.get("pages")
-    if isinstance(raw_pages, Sequence) and not isinstance(raw_pages, str | bytes):
-        pages = [item for item in raw_pages if isinstance(item, str)]
-        return None, pages
+    for field in _PAGE_LIST_FIELD_CANDIDATES:
+        raw_pages = row.get(field)
+        if isinstance(raw_pages, Sequence) and not isinstance(raw_pages, str | bytes):
+            pages: list[str] = []
+            for item in raw_pages:
+                if isinstance(item, str):
+                    pages.append(item)
+                elif isinstance(item, Mapping):
+                    for text_key in ("text", "content", "body"):
+                        candidate = item.get(text_key)
+                        if isinstance(candidate, str):
+                            pages.append(candidate)
+                            break
+            return None, pages
 
     for field in _TEXT_FIELD_CANDIDATES:
         value = row.get(field)
@@ -443,12 +798,13 @@ def _extract_row_date(
         return None, False
 
     has_date_field = False
-    for field in _DATE_FIELD_CANDIDATES:
-        if field in row:
-            has_date_field = True
-            parsed = _parse_hf_date(row.get(field))
-            if parsed is not None:
-                return parsed, True
+    for mapping in _row_mappings(row):
+        for field in _DATE_FIELD_CANDIDATES:
+            if field in mapping:
+                has_date_field = True
+                parsed = _parse_hf_date(mapping.get(field))
+                if parsed is not None:
+                    return parsed, True
     return None, has_date_field
 
 
@@ -460,14 +816,19 @@ def _parse_row(
     dataset: str,
     config: str,
     split: str,
-    is_wikipedia: bool,
+    content_type: ContentType | None,
+    book_collection: BookCollection | None,
     config_language: str | None,
     active_language: str | None,
     include_dates: bool,
 ) -> _ParsedRow:
+    is_wikipedia = content_type == "wikipedia"
+    is_books = content_type == "books"
+    id_candidates = _WIKI_ID_FIELD_CANDIDATES if is_wikipedia else _GENERIC_ID_FIELD_CANDIDATES
+
     page_id = _parse_optional_int(row.get("page_id") or row.get("pageid"))
     raw_id: object = None
-    for field in _ID_FIELD_CANDIDATES:
+    for field in id_candidates:
         candidate = row.get(field)
         if candidate is not None and str(candidate).strip():
             raw_id = candidate
@@ -478,16 +839,18 @@ def _parse_row(
 
     revision_id = _parse_optional_int(row.get("revision_id") or row.get("revid"))
 
-    raw_title: str | None = None
-    for field in _TITLE_FIELD_CANDIDATES:
-        raw_title = _clean_optional_str(row.get(field))
-        if raw_title is not None:
-            break
+    _, title_val = _lookup_row_field(row, _TITLE_FIELD_CANDIDATES)
+    raw_title = _clean_optional_str(title_val)
 
     source_id = str(raw_id).strip() if raw_id is not None else str(row_idx)
-    title = _normalize_whitespace(raw_title) if raw_title is not None else (
-        f"Article {source_id}" if is_wikipedia else f"Document {source_id}"
-    )
+    if raw_title is not None:
+        title = _normalize_whitespace(raw_title)
+    elif is_wikipedia:
+        title = f"Article {source_id}"
+    elif is_books:
+        title = f"Book {source_id}"
+    else:
+        title = f"Document {source_id}"
 
     row_language = _extract_row_language(row)
     resolved_language = (
@@ -500,17 +863,16 @@ def _parse_row(
     else:
         doc_id = f"huggingface:{dataset}:{config}:{source_id}"
 
-    url: str | None = None
-    for field in _URL_FIELD_CANDIDATES:
-        url = _clean_optional_str(row.get(field))
-        if url is not None:
-            break
+    _, url_val = _lookup_row_field(row, _URL_FIELD_CANDIDATES)
+    url = _clean_optional_str(url_val)
     if url is None and is_wikipedia and raw_title is not None:
         url = _fallback_wikipedia_url(resolved_language or DEFAULT_LANGUAGE, raw_title)
 
     date, has_date_metadata = _extract_row_date(row, include_dates=include_dates)
     text, pages = _extract_row_text(row)
     authors = _extract_authors(row)
+    isbn = _extract_isbn(row) if is_books else None
+    publisher = _extract_publisher(row) if is_books else None
 
     extra: dict[str, Any] = {
         "dataset": dataset,
@@ -518,8 +880,19 @@ def _parse_row(
         "split": split,
         "row_idx": row_idx,
     }
-    if not is_wikipedia and resolved_language is not None:
+    if not is_wikipedia and not is_books and resolved_language is not None:
         extra["language"] = resolved_language
+    if is_books:
+        metadata = row.get("metadata")
+        meta_map = metadata if isinstance(metadata, Mapping) else {}
+        for extra_field in _BOOK_EXTRA_FIELDS:
+            val = row.get(extra_field)
+            if val is None:
+                val = meta_map.get(extra_field)
+            if val is not None:
+                extra[extra_field] = val
+        if book_collection is not None and "collection" not in extra:
+            extra["collection"] = book_collection
     if truncated_cells:
         extra["truncated_cells"] = list(truncated_cells)
 
@@ -533,6 +906,8 @@ def _parse_row(
         row_language=row_language,
         page_id=page_id,
         revision_id=revision_id,
+        isbn=isbn,
+        publisher=publisher,
         text=text,
         pages=pages,
         authors=authors,
@@ -557,6 +932,7 @@ class HuggingFaceSource(DataSource):
         *,
         base_url: str = HUGGINGFACE_API_URL,
         content_type: str | None | _UnsetType = _UNSET,
+        collection: str | None = None,
         dataset: str | None = None,
         config: str | None = None,
         split: str | None = None,
@@ -587,24 +963,53 @@ class HuggingFaceSource(DataSource):
         cleaned_snapshot = _clean_optional_text_param(
             wikipedia_snapshot, name="wikipedia_snapshot"
         )
+        validated_collection: BookCollection | None = (
+            _validate_book_collection(collection) if collection is not None else None
+        )
 
         resolved_content_type: ContentType | None
         if content_type is _UNSET:
-            resolved_content_type = DEFAULT_CONTENT_TYPE if cleaned_dataset is None else None
+            if validated_collection is not None:
+                resolved_content_type = "books"
+            elif cleaned_dataset is None:
+                resolved_content_type = DEFAULT_CONTENT_TYPE
+            else:
+                resolved_content_type = None
         elif content_type is None:
             if cleaned_dataset is None:
                 raise ValueError(
-                    "Unsupported content_type None; provide content_type='wikipedia' or a dataset."
+                    "Unsupported content_type None; provide content_type='wikipedia', "
+                    "'books', or a dataset."
                 )
             resolved_content_type = None
         else:
             resolved_content_type = _validate_content_type(content_type)
 
-        resolved_dataset: str | None
-        if resolved_content_type == "wikipedia" and cleaned_dataset is None:
-            resolved_dataset = WIKIPEDIA_DATASET
+        if validated_collection is not None and resolved_content_type != "books":
+            raise ValueError("collection is only supported when content_type='books'.")
+
+        resolved_collection: BookCollection | None
+        if resolved_content_type == "books":
+            if validated_collection is not None:
+                resolved_collection = validated_collection
+            elif cleaned_dataset is not None:
+                resolved_collection = _BOOK_DATASET_TO_COLLECTION.get(cleaned_dataset)
+            else:
+                resolved_collection = DEFAULT_BOOK_COLLECTION
         else:
+            resolved_collection = None
+
+        resolved_dataset: str | None
+        if cleaned_dataset is not None:
             resolved_dataset = cleaned_dataset
+        elif resolved_content_type == "wikipedia":
+            resolved_dataset = WIKIPEDIA_DATASET
+        elif resolved_content_type == "books":
+            resolved_dataset = _BOOK_COLLECTION_DATASETS[
+                resolved_collection or DEFAULT_BOOK_COLLECTION
+            ]
+        else:
+            resolved_dataset = None
 
         if language is _UNSET:
             self._language_explicit = False
@@ -657,6 +1062,7 @@ class HuggingFaceSource(DataSource):
 
         self.base_url = cleaned_base_url
         self.content_type: ContentType | None = resolved_content_type
+        self.collection: BookCollection | None = resolved_collection
         self.dataset = resolved_dataset
         self.config = cleaned_config
         self.split = cleaned_split
@@ -668,7 +1074,9 @@ class HuggingFaceSource(DataSource):
         self.text_page_size = text_page_size
         self.page_separator = page_separator
         self.join_separator = join_separator
-        self._explicit_content_type = content_type is not _UNSET
+        self._explicit_content_type = (
+            content_type is not _UNSET or validated_collection is not None
+        )
 
         if client is not None:
             self._client = client
@@ -757,10 +1165,12 @@ class HuggingFaceSource(DataSource):
                 author/contributor fields when available; when ``False`` (default),
                 leave ``Document.authors`` empty.
             **kwargs: Optional per-call overrides:
-                ``content_type``, ``dataset``, ``config``, ``split``,
-                ``wikipedia_snapshot``, ``offset``, ``page_size``,
-                ``text_page_size``, ``page_separator``, ``join_separator``,
-                ``include_dates``, ``resolve_splits``.
+                ``content_type`` (``"wikipedia"`` or ``"books"``),
+                ``collection`` (``"finepdfs"`` or ``"common_corpus"``),
+                ``dataset``, ``config``, ``split``, ``wikipedia_snapshot``,
+                ``offset``, ``page_size``, ``text_page_size``,
+                ``page_separator``, ``join_separator``, ``include_dates``,
+                ``resolve_splits``.
         """
         self.validate_limit(limit)
         since_date = self.parse_since(since)
@@ -769,6 +1179,11 @@ class HuggingFaceSource(DataSource):
 
         has_dataset_override = "dataset" in kwargs
         dataset_override = _clean_optional_text_param(kwargs.pop("dataset", None), name="dataset")
+        has_collection_override = "collection" in kwargs
+        raw_collection = kwargs.pop("collection", None)
+        collection_override: BookCollection | None = (
+            _validate_book_collection(raw_collection) if raw_collection is not None else None
+        )
         has_content_type_override = "content_type" in kwargs
         raw_content_type = kwargs.pop("content_type", _UNSET)
 
@@ -778,22 +1193,46 @@ class HuggingFaceSource(DataSource):
                 resolved_ds = dataset_override or self.dataset
                 if resolved_ds is None:
                     raise ValueError(
-                        "Unsupported content_type None; provide content_type='wikipedia' "
-                        "or a dataset."
+                        "Unsupported content_type None; provide content_type='wikipedia', "
+                        "'books', or a dataset."
                     )
                 active_content_type = None
             else:
                 active_content_type = _validate_content_type(raw_content_type)
+        elif has_collection_override and collection_override is not None:
+            if self._explicit_content_type and self.content_type != "books":
+                raise ValueError("collection is only supported when content_type='books'.")
+            active_content_type = "books"
         elif has_dataset_override and dataset_override is not None:
             if (
                 (self._explicit_content_type and self.content_type == "wikipedia")
                 or dataset_override == WIKIPEDIA_DATASET
             ):
                 active_content_type = "wikipedia"
+            elif (
+                (self._explicit_content_type and self.content_type == "books")
+                or dataset_override in _BOOK_DATASET_TO_COLLECTION
+            ):
+                active_content_type = "books"
             else:
                 active_content_type = None
         else:
             active_content_type = self.content_type
+
+        if active_content_type != "books" and collection_override is not None:
+            raise ValueError("collection is only supported when content_type='books'.")
+
+        active_collection: BookCollection | None
+        if active_content_type != "books":
+            active_collection = None
+        elif has_collection_override and collection_override is not None:
+            active_collection = collection_override
+        elif has_dataset_override and dataset_override is not None:
+            active_collection = _BOOK_DATASET_TO_COLLECTION.get(dataset_override)
+        elif self.content_type == "books":
+            active_collection = self.collection
+        else:
+            active_collection = DEFAULT_BOOK_COLLECTION
 
         active_dataset: str | None
         if dataset_override is not None:
@@ -804,28 +1243,30 @@ class HuggingFaceSource(DataSource):
                 if self.content_type == "wikipedia" and self.dataset is not None
                 else WIKIPEDIA_DATASET
             )
+        elif active_content_type == "books":
+            if has_collection_override and collection_override is not None:
+                active_dataset = _BOOK_COLLECTION_DATASETS[collection_override]
+            elif self.content_type == "books" and self.dataset is not None:
+                active_dataset = self.dataset
+            else:
+                active_dataset = _BOOK_COLLECTION_DATASETS[
+                    active_collection or DEFAULT_BOOK_COLLECTION
+                ]
         else:
             active_dataset = self.dataset
 
         if active_dataset is None:
             raise ValueError("dataset must be provided when content_type is None.")
 
+        dataset_changed = active_dataset != self.dataset
         config_override = _clean_optional_text_param(kwargs.pop("config", None), name="config")
         active_config = config_override if config_override is not None else self.config
-        if (
-            config_override is None
-            and has_dataset_override
-            and dataset_override != self.dataset
-        ):
+        if config_override is None and dataset_changed:
             active_config = None
 
         split_override = _clean_optional_text_param(kwargs.pop("split", None), name="split")
         active_split = split_override if split_override is not None else self.split
-        if (
-            split_override is None
-            and has_dataset_override
-            and dataset_override != self.dataset
-        ):
+        if split_override is None and dataset_changed:
             active_split = None
 
         snapshot_raw = kwargs.pop("wikipedia_snapshot", _UNSET)
@@ -889,7 +1330,8 @@ class HuggingFaceSource(DataSource):
             dataset=active_dataset,
             requested_config=active_config,
             requested_split=active_split,
-            is_wikipedia=is_wikipedia,
+            content_type=active_content_type,
+            book_collection=active_collection,
             wikipedia_snapshot=active_snapshot,
             active_language=active_language,
             explicit_language=explicit_language,
@@ -951,7 +1393,8 @@ class HuggingFaceSource(DataSource):
         dataset: str,
         requested_config: str | None,
         requested_split: str | None,
-        is_wikipedia: bool,
+        content_type: ContentType | None,
+        book_collection: BookCollection | None,
         wikipedia_snapshot: str | None,
         active_language: str | None,
         explicit_language: bool,
@@ -969,6 +1412,8 @@ class HuggingFaceSource(DataSource):
         join_separator: str,
         resolve_splits: bool,
     ) -> Iterator[Document]:
+        is_wikipedia = content_type == "wikipedia"
+        is_books = content_type == "books"
         target = self._resolve_target(
             dataset=dataset,
             requested_config=requested_config,
@@ -1026,8 +1471,13 @@ class HuggingFaceSource(DataSource):
             if not raw_rows:
                 return []
 
-            if feature_names is not None and any(
-                name in _LANGUAGE_FIELD_CANDIDATES for name in feature_names
+            if (
+                feature_names is not None
+                and any(name in _LANGUAGE_FIELD_CANDIDATES for name in feature_names)
+            ) or any(
+                field in row
+                for _, row, _ in raw_rows
+                for field in _LANGUAGE_FIELD_CANDIDATES
             ):
                 has_language_feature = True
 
@@ -1039,7 +1489,8 @@ class HuggingFaceSource(DataSource):
                     dataset=dataset,
                     config=config,
                     split=split,
-                    is_wikipedia=is_wikipedia,
+                    content_type=content_type,
+                    book_collection=book_collection,
                     config_language=config_language,
                     active_language=effective_language,
                     include_dates=include_dates,
@@ -1070,7 +1521,7 @@ class HuggingFaceSource(DataSource):
 
             if needs_client_language_filter and active_language is not None:
                 if parsed.row_language is not None:
-                    if parsed.row_language != active_language:
+                    if not _languages_match(parsed.row_language, active_language):
                         continue
                 elif has_language_feature:
                     continue
@@ -1108,6 +1559,21 @@ class HuggingFaceSource(DataSource):
                     extra=dict(parsed.extra),
                     **text_content.as_dict(),
                 )
+            elif is_books:
+                yield BookDocument(
+                    id=parsed.doc_id,
+                    source_id=parsed.source_id,
+                    title=parsed.title,
+                    date=parsed.date,
+                    url=parsed.url,
+                    language=parsed.language,
+                    isbn=parsed.isbn,
+                    publisher=parsed.publisher,
+                    dataset=dataset,
+                    authors=authors,
+                    extra=dict(parsed.extra),
+                    **text_content.as_dict(),
+                )
             else:
                 yield Document(
                     id=parsed.doc_id,
@@ -1122,7 +1588,9 @@ class HuggingFaceSource(DataSource):
 
 
 __all__ = [
+    "COMMON_CORPUS_DATASET",
     "DEFAULT_BACKOFF_FACTOR",
+    "DEFAULT_BOOK_COLLECTION",
     "DEFAULT_CONTENT_TYPE",
     "DEFAULT_JITTER",
     "DEFAULT_LANGUAGE",
@@ -1132,9 +1600,11 @@ __all__ = [
     "DEFAULT_PAGE_SIZE",
     "DEFAULT_SPLIT",
     "DEFAULT_WIKIPEDIA_SNAPSHOT",
+    "FINEPDFS_DATASET",
     "HUGGINGFACE_API_URL",
     "MAX_PAGE_SIZE",
     "WIKIPEDIA_DATASET",
+    "BookCollection",
     "ContentType",
     "HuggingFaceSource",
 ]
