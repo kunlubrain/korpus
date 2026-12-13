@@ -13,12 +13,18 @@ import httpx
 import pytest
 
 import korpus
+import korpus.sources
 from korpus import (
+    ArxivSource,
+    BookDocument,
     DataSource,
     Document,
+    HuggingFaceSource,
+    OpenAlexSource,
     ScientificPaperDocument,
     SourceRegistry,
     UnknownSourceError,
+    WikimediaSource,
     WikipediaDocument,
     default_registry,
     filter_documents_by_search,
@@ -27,6 +33,11 @@ from korpus import (
     list_sources,
     register_source,
     stream,
+)
+from korpus.sources.huggingface import (
+    DEFAULT_WIKIPEDIA_SNAPSHOT,
+    FINEPDFS_DATASET,
+    WIKIPEDIA_DATASET,
 )
 from korpus.sources.openalex import reconstruct_abstract
 
@@ -324,7 +335,16 @@ class ContractHarness:
     expected_fr_ids: list[str] | None = None
 
 
-@pytest.fixture(params=["arxiv", "openalex", "wikimedia", "news"])
+@pytest.fixture(
+    params=[
+        "arxiv",
+        "openalex",
+        "wikimedia",
+        "huggingface-wikipedia",
+        "huggingface-books",
+        "news",
+    ]
+)
 def contract_source(request: pytest.FixtureRequest) -> Iterator[ContractHarness]:
     """Provide a uniform test harness for each built-in and custom source."""
     source_name: str = request.param
@@ -557,6 +577,261 @@ def contract_source(request: pytest.FixtureRequest) -> Iterator[ContractHarness]
         )
         return
 
+    if source_name == "huggingface-wikipedia":
+        hf_wiki_rows: dict[tuple[str, str, str], list[dict[str, Any]]] = {
+            (WIKIPEDIA_DATASET, f"{DEFAULT_WIKIPEDIA_SNAPSHOT}.en", "train"): [
+                {
+                    "row_idx": 0,
+                    "row": {
+                        "id": "1001",
+                        "title": "Attention Routing in Large Corpora",
+                        "text": "First wiki section.\fSecond wiki section.",
+                        "url": "https://en.wikipedia.org/wiki/Attention_Routing_in_Large_Corpora",
+                        "timestamp": "2024-01-10T09:00:00Z",
+                        "revid": 5001,
+                        "contributors": [
+                            {"userid": 1, "name": "Alice Researcher"},
+                            {"userid": 2, "name": "Bob Scientist"},
+                        ],
+                    },
+                },
+                {
+                    "row_idx": 1,
+                    "row": {
+                        "id": "1002",
+                        "title": "Unified Streaming Interfaces",
+                        "text": "Second wiki summary.",
+                        "url": "https://en.wikipedia.org/wiki/Unified_Streaming_Interfaces",
+                        "timestamp": "2024-01-11T09:00:00Z",
+                        "revid": 5002,
+                        "authors": ["Carol Theorist"],
+                    },
+                },
+                {
+                    "row_idx": 2,
+                    "row": {
+                        "id": "1003",
+                        "title": "Zero-Extract Metadata Article",
+                        "text": "   ",
+                        "url": "https://en.wikipedia.org/wiki/Zero-Extract_Metadata_Article",
+                        "timestamp": "2024-01-12T09:00:00Z",
+                        "revid": 5003,
+                    },
+                },
+            ],
+            (WIKIPEDIA_DATASET, f"{DEFAULT_WIKIPEDIA_SNAPSHOT}.fr", "train"): [
+                {
+                    "row_idx": 0,
+                    "row": {
+                        "id": "1002",
+                        "title": "Interfaces de streaming unifiées",
+                        "text": "Résumé wiki en français.",
+                        "url": "https://fr.wikipedia.org/wiki/Interfaces_de_streaming_unifiées",
+                        "timestamp": "2024-01-11T09:00:00Z",
+                        "revid": 6002,
+                        "authors": ["Carol Theorist"],
+                    },
+                }
+            ],
+        }
+
+        def hf_wiki_handler(http_request: httpx.Request) -> httpx.Response:
+            nonlocal fetch_count
+            fetch_count += 1
+            path = http_request.url.path
+            params = http_request.url.params
+            dataset = params.get("dataset", "")
+            config = params.get("config", "")
+            split = params.get("split", "")
+            all_rows = hf_wiki_rows.get((dataset, config, split), [])
+
+            if path == "/search":
+                needle = params.get("query", "").strip().lower()
+                matched = [
+                    entry
+                    for entry in all_rows
+                    if needle in str(entry["row"].get("title", "")).lower()
+                    or needle in str(entry["row"].get("text", "")).lower()
+                ]
+            elif path == "/rows":
+                matched = list(all_rows)
+            else:
+                return httpx.Response(404, json={"error": f"Unknown endpoint {path}"})
+
+            offset = int(params.get("offset", "0"))
+            length = int(params.get("length", "20"))
+            batch = matched[offset : offset + length]
+            return httpx.Response(
+                200,
+                json={
+                    "rows": batch,
+                    "num_rows_total": len(matched),
+                    "num_rows_per_page": length,
+                    "partial": False,
+                },
+            )
+
+        hf_wiki_en_ids = [
+            "huggingface:wikipedia:en:1001",
+            "huggingface:wikipedia:en:1002",
+            "huggingface:wikipedia:en:1003",
+        ]
+        yield ContractHarness(
+            source_name="huggingface",
+            expected_doc_type=WikipediaDocument,
+            expected_ids=hf_wiki_en_ids,
+            query_match="attention",
+            expected_match_ids=["huggingface:wikipedia:en:1001"],
+            supports_language_filter=True,
+            expected_en_ids=hf_wiki_en_ids,
+            expected_fr_ids=["huggingface:wikipedia:fr:1002"],
+            search_term="first",
+            expected_search_ids=["huggingface:wikipedia:en:1001"],
+            source_kwargs={
+                "content_type": "wikipedia",
+                "transport": httpx.MockTransport(hf_wiki_handler),
+                "min_request_interval": 0.0,
+                "page_size": 2,
+            },
+            get_fetch_count=lambda: fetch_count,
+            reset_fetch_count=reset_count,
+        )
+        return
+
+    if source_name == "huggingface-books":
+        hf_book_rows: dict[tuple[str, str, str], list[dict[str, Any]]] = {
+            (FINEPDFS_DATASET, "eng_Latn", "train"): [
+                {
+                    "row_idx": 0,
+                    "row": {
+                        "id": "book-1",
+                        "title": "Attention Routing in Large Corpora",
+                        "pages": ["First book chapter.", "Second book chapter."],
+                        "url": "https://example.org/books/book-1.pdf",
+                        "date": "2024-01-10T09:00:00Z",
+                        "isbn": "978-0-00-000001-1",
+                        "publisher": "Corpus Press",
+                        "authors": ["Alice Researcher", "Bob Scientist"],
+                    },
+                },
+                {
+                    "row_idx": 1,
+                    "row": {
+                        "id": "book-2",
+                        "title": "Unified Streaming Interfaces",
+                        "text": "Second book summary.",
+                        "url": "https://example.org/books/book-2.pdf",
+                        "date": "2024-01-11T09:00:00Z",
+                        "publisher": "Corpus Press",
+                        "authors": ["Carol Theorist"],
+                    },
+                },
+                {
+                    "row_idx": 2,
+                    "row": {
+                        "id": "book-3",
+                        "title": "Zero-Extract Metadata Book",
+                        "text": "   ",
+                        "url": "https://example.org/books/book-3.pdf",
+                        "date": "2024-01-12T09:00:00Z",
+                    },
+                },
+            ],
+            (FINEPDFS_DATASET, "fra_Latn", "train"): [
+                {
+                    "row_idx": 0,
+                    "row": {
+                        "id": "book-fr-1",
+                        "title": "Interfaces de streaming unifiées",
+                        "text": "Résumé du livre en français.",
+                        "url": "https://example.org/books/book-fr-1.pdf",
+                        "date": "2024-01-11T09:00:00Z",
+                        "authors": ["Carol Theorist"],
+                    },
+                }
+            ],
+        }
+
+        def hf_books_handler(http_request: httpx.Request) -> httpx.Response:
+            nonlocal fetch_count
+            path = http_request.url.path
+            params = http_request.url.params
+            dataset = params.get("dataset", "")
+
+            if path == "/splits":
+                if dataset != FINEPDFS_DATASET:
+                    return httpx.Response(404, json={"error": f"Dataset {dataset} not found"})
+                return httpx.Response(
+                    200,
+                    json={
+                        "splits": [
+                            {"dataset": FINEPDFS_DATASET, "config": "eng_Latn", "split": "train"},
+                            {"dataset": FINEPDFS_DATASET, "config": "fra_Latn", "split": "train"},
+                        ],
+                        "pending": [],
+                        "failed": [],
+                    },
+                )
+
+            fetch_count += 1
+            config = params.get("config", "")
+            split = params.get("split", "")
+            all_rows = hf_book_rows.get((dataset, config, split), [])
+
+            if path == "/search":
+                needle = params.get("query", "").strip().lower()
+                matched = [
+                    entry
+                    for entry in all_rows
+                    if needle in str(entry["row"].get("title", "")).lower()
+                    or needle in str(entry["row"].get("text", "")).lower()
+                    or any(needle in p.lower() for p in entry["row"].get("pages", []))
+                ]
+            elif path == "/rows":
+                matched = list(all_rows)
+            else:
+                return httpx.Response(404, json={"error": f"Unknown endpoint {path}"})
+
+            offset = int(params.get("offset", "0"))
+            length = int(params.get("length", "20"))
+            batch = matched[offset : offset + length]
+            return httpx.Response(
+                200,
+                json={
+                    "rows": batch,
+                    "num_rows_total": len(matched),
+                    "num_rows_per_page": length,
+                    "partial": False,
+                },
+            )
+
+        hf_book_en_ids = [
+            f"huggingface:{FINEPDFS_DATASET}:eng_Latn:book-1",
+            f"huggingface:{FINEPDFS_DATASET}:eng_Latn:book-2",
+            f"huggingface:{FINEPDFS_DATASET}:eng_Latn:book-3",
+        ]
+        yield ContractHarness(
+            source_name="huggingface",
+            expected_doc_type=BookDocument,
+            expected_ids=hf_book_en_ids,
+            query_match="attention",
+            expected_match_ids=[hf_book_en_ids[0]],
+            supports_language_filter=True,
+            expected_en_ids=hf_book_en_ids,
+            expected_fr_ids=[f"huggingface:{FINEPDFS_DATASET}:fra_Latn:book-fr-1"],
+            search_term="first",
+            expected_search_ids=[hf_book_en_ids[0]],
+            source_kwargs={
+                "content_type": "books",
+                "transport": httpx.MockTransport(hf_books_handler),
+                "min_request_interval": 0.0,
+                "page_size": 2,
+            },
+            get_fetch_count=lambda: fetch_count,
+            reset_fetch_count=reset_count,
+        )
+        return
+
     created_sources: list[MockNewsSource] = []
 
     def news_factory(**kwargs: Any) -> MockNewsSource:
@@ -590,20 +865,41 @@ def contract_source(request: pytest.FixtureRequest) -> Iterator[ContractHarness]
 
 
 def test_top_level_public_api_exports() -> None:
-    """Verify required public symbols are exported at top-level korpus."""
+    """Verify required public symbols are exported at top-level korpus and korpus.sources."""
     expected_symbols = {
+        "ArxivSource",
+        "BookDocument",
         "DataSource",
         "Document",
+        "HuggingFaceSource",
+        "OpenAlexSource",
         "ScientificPaperDocument",
+        "WikimediaSource",
+        "WikipediaDocument",
         "get_source",
         "list_sources",
         "register_source",
         "stream",
     }
     assert expected_symbols.issubset(set(korpus.__all__))
-    assert {"arxiv", "openalex", "wikimedia"}.issubset(set(list_sources()))
+    assert list_sources() == ["arxiv", "huggingface", "openalex", "wikimedia"]
+    assert korpus.list_sources() == ["arxiv", "huggingface", "openalex", "wikimedia"]
+
+    expected_sources = {
+        "ArxivSource",
+        "HuggingFaceSource",
+        "OpenAlexSource",
+        "WikimediaSource",
+    }
+    assert expected_sources.issubset(set(korpus.sources.__all__))
+    assert korpus.ArxivSource is ArxivSource is korpus.sources.ArxivSource
+    assert korpus.HuggingFaceSource is HuggingFaceSource is korpus.sources.HuggingFaceSource
+    assert korpus.OpenAlexSource is OpenAlexSource is korpus.sources.OpenAlexSource
+    assert korpus.WikimediaSource is WikimediaSource is korpus.sources.WikimediaSource
+    assert korpus.BookDocument is BookDocument
     assert korpus.Document is Document
     assert korpus.ScientificPaperDocument is ScientificPaperDocument
+    assert korpus.WikipediaDocument is WikipediaDocument
     assert korpus.DataSource is DataSource
     assert korpus.get_source is get_source
     assert korpus.list_sources is list_sources
@@ -945,6 +1241,77 @@ def test_contract_since_unsupported_returns_empty_without_fetching() -> None:
     assert [d.id for d in stream("undated", registry=custom_registry)] == ["undated:1"]
     assert list(stream("undated", since="2024-01-01", registry=custom_registry)) == []
 
+    # Wikimedia with include_revisions=False cannot filter by date and yields [] without fetching.
+    wiki_requests: list[httpx.Request] = []
+
+    def wiki_noop_handler(req: httpx.Request) -> httpx.Response:
+        wiki_requests.append(req)
+        return httpx.Response(200, json={})
+
+    wiki_empty = list(
+        stream(
+            "wikimedia",
+            since="2024-01-11",
+            include_revisions=False,
+            source_kwargs={
+                "transport": httpx.MockTransport(wiki_noop_handler),
+                "min_request_interval": 0.0,
+            },
+        )
+    )
+    assert wiki_empty == []
+    assert wiki_requests == []
+
+    # HuggingFace with include_dates=False yields [] without fetching; undated datasets yield [].
+    hf_requests: list[httpx.Request] = []
+
+    def hf_undated_handler(http_request: httpx.Request) -> httpx.Response:
+        hf_requests.append(http_request)
+        return httpx.Response(
+            200,
+            json={
+                "rows": [
+                    {
+                        "row_idx": 0,
+                        "row": {"id": "1", "title": "Undated HF Row", "text": "No date column."},
+                    }
+                ],
+                "num_rows_total": 1,
+                "features": [
+                    {"name": "id", "type": {"dtype": "string"}},
+                    {"name": "title", "type": {"dtype": "string"}},
+                    {"name": "text", "type": {"dtype": "string"}},
+                ],
+            },
+        )
+
+    hf_no_dates = list(
+        stream(
+            "huggingface",
+            since="2024-01-11",
+            include_dates=False,
+            source_kwargs={
+                "transport": httpx.MockTransport(hf_undated_handler),
+                "min_request_interval": 0.0,
+            },
+        )
+    )
+    assert hf_no_dates == []
+    assert hf_requests == []
+
+    hf_undated_ds = list(
+        stream(
+            "huggingface",
+            since="2024-01-11",
+            source_kwargs={
+                "transport": httpx.MockTransport(hf_undated_handler),
+                "min_request_interval": 0.0,
+            },
+        )
+    )
+    assert hf_undated_ds == []
+    assert len(hf_requests) == 1
+
 
 def test_contract_language_filtering_and_unsupported_ignore(
     contract_source: ContractHarness,
@@ -1152,3 +1519,32 @@ def test_contract_include_authors_population(
     assert with_authors[0].authors == ["Alice Researcher", "Bob Scientist"]
     assert with_authors[1].authors == ["Carol Theorist"]
     assert with_authors[2].authors == []
+
+
+def test_contract_lazy_early_stop_and_zero_disk_writes(
+    contract_source: ContractHarness,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stopping early avoids fetching extra pages and writes zero files to disk."""
+    monkeypatch.chdir(tmp_path)
+    contract_source.reset_fetch_count()
+
+    doc_iter = stream(
+        contract_source.source_name,
+        paged=True,
+        source_kwargs=contract_source.source_kwargs,
+    )
+    assert contract_source.get_fetch_count() == 0
+    assert list(tmp_path.iterdir()) == []
+
+    first_doc = next(doc_iter)
+    assert first_doc.id == contract_source.expected_ids[0]
+    assert contract_source.get_fetch_count() == 1
+
+    close_fn = getattr(doc_iter, "close", None)
+    if callable(close_fn):
+        close_fn()
+
+    assert contract_source.get_fetch_count() == 1
+    assert list(tmp_path.iterdir()) == []
