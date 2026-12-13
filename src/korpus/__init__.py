@@ -26,7 +26,7 @@ from korpus.registry import (
     register_source,
     stream,
 )
-from korpus.sources import ArxivSource, OpenAlexSource, WikimediaSource
+from korpus.sources import ArxivSource, HuggingFaceSource, OpenAlexSource, WikimediaSource
 from korpus.text import (
     TextContent,
     filter_documents_by_search,
@@ -47,6 +47,7 @@ __all__ = [
     "DataSource",
     "Document",
     "HttpClient",
+    "HuggingFaceSource",
     "KorpusError",
     "OpenAlexSource",
     "RateLimitError",
