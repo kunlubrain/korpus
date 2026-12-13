@@ -92,4 +92,4 @@ jobs:
           python -m venv /tmp/korpus-venv
           /tmp/korpus-venv/bin/pip install --upgrade pip
           /tmp/korpus-venv/bin/pip install dist/*.whl
-          /tmp/korpus-venv/bin/python -c "import korpus; sources = korpus.list_sources(); print(sources); assert sources == ['arxiv', 'openalex']"
+          /tmp/korpus-venv/bin/python -c "import korpus; sources = korpus.list_sources(); print(sources); assert sources == ['arxiv', 'openalex', 'wikimedia']"

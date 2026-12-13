@@ -26,7 +26,7 @@ from korpus.registry import (
     register_source,
     stream,
 )
-from korpus.sources import ArxivSource, OpenAlexSource
+from korpus.sources import ArxivSource, OpenAlexSource, WikimediaSource
 from korpus.text import (
     TextContent,
     filter_documents_by_search,
@@ -57,6 +57,7 @@ __all__ = [
     "SourceRegistry",
     "TextContent",
     "UnknownSourceError",
+    "WikimediaSource",
     "WikipediaDocument",
     "__version__",
     "default_registry",

@@ -19,6 +19,7 @@ from korpus import (
     ScientificPaperDocument,
     SourceRegistry,
     UnknownSourceError,
+    WikipediaDocument,
     default_registry,
     filter_documents_by_search,
     format_text,
@@ -320,9 +321,10 @@ class ContractHarness:
     source_kwargs: dict[str, Any]
     get_fetch_count: Callable[[], int]
     reset_fetch_count: Callable[[], None]
+    expected_fr_ids: list[str] | None = None
 
 
-@pytest.fixture(params=["arxiv", "openalex", "news"])
+@pytest.fixture(params=["arxiv", "openalex", "wikimedia", "news"])
 def contract_source(request: pytest.FixtureRequest) -> Iterator[ContractHarness]:
     """Provide a uniform test harness for each built-in and custom source."""
     source_name: str = request.param
@@ -422,6 +424,139 @@ def contract_source(request: pytest.FixtureRequest) -> Iterator[ContractHarness]
         )
         return
 
+    if source_name == "wikimedia":
+        wiki_pages: dict[str, list[dict[str, Any]]] = {
+            "en": [
+                {
+                    "pageid": 1001,
+                    "ns": 0,
+                    "title": "Attention Routing in Large Corpora",
+                    "extract": "First wiki section.\fSecond wiki section.",
+                    "fullurl": "https://en.wikipedia.org/wiki/Attention_Routing_in_Large_Corpora",
+                    "revisions": [
+                        {
+                            "revid": 5001,
+                            "timestamp": "2024-01-10T09:00:00Z",
+                            "user": "Alice Researcher",
+                        },
+                    ],
+                    "contributors": [
+                        {"userid": 1, "name": "Alice Researcher"},
+                        {"userid": 2, "name": "Bob Scientist"},
+                    ],
+                },
+                {
+                    "pageid": 1002,
+                    "ns": 0,
+                    "title": "Unified Streaming Interfaces",
+                    "extract": "Second wiki summary.",
+                    "fullurl": "https://en.wikipedia.org/wiki/Unified_Streaming_Interfaces",
+                    "revisions": [
+                        {
+                            "revid": 5002,
+                            "timestamp": "2024-01-11T09:00:00Z",
+                            "user": "Carol Theorist",
+                        }
+                    ],
+                },
+                {
+                    "pageid": 1003,
+                    "ns": 0,
+                    "title": "Zero-Extract Metadata Article",
+                    "extract": "   ",
+                    "fullurl": "https://en.wikipedia.org/wiki/Zero-Extract_Metadata_Article",
+                    "revisions": [
+                        {"revid": 5003, "timestamp": "2024-01-12T09:00:00Z"}
+                    ],
+                },
+            ],
+            "fr": [
+                {
+                    "pageid": 1002,
+                    "ns": 0,
+                    "title": "Interfaces de streaming unifiées",
+                    "extract": "Résumé wiki en français.",
+                    "fullurl": "https://fr.wikipedia.org/wiki/Interfaces_de_streaming_unifiées",
+                    "revisions": [
+                        {
+                            "revid": 6002,
+                            "timestamp": "2024-01-11T09:00:00Z",
+                            "user": "Carol Theorist",
+                        }
+                    ],
+                }
+            ],
+        }
+
+        def wikimedia_handler(http_request: httpx.Request) -> httpx.Response:
+            nonlocal fetch_count
+            fetch_count += 1
+            lang = http_request.url.host.split(".", 1)[0]
+            lang_pages = wiki_pages.get(lang, [])
+            generator = http_request.url.params.get("generator", "allpages")
+            if generator == "search":
+                needle = http_request.url.params.get("gsrsearch", "").strip().lower()
+                offset = int(http_request.url.params.get("gsroffset", "0"))
+                batch_limit = int(http_request.url.params.get("gsrlimit", "10"))
+                matched = [
+                    p
+                    for p in lang_pages
+                    if needle in p["title"].lower()
+                    or needle in str(p.get("extract", "")).lower()
+                ]
+                batch = matched[offset : offset + batch_limit]
+                next_offset = offset + len(batch)
+                payload: dict[str, Any] = {"batchcomplete": True}
+                if batch:
+                    payload["query"] = {"pages": batch}
+                if next_offset < len(matched):
+                    payload["continue"] = {"gsroffset": next_offset, "continue": "-||"}
+                return httpx.Response(200, json=payload)
+
+            gapcontinue = http_request.url.params.get("gapcontinue")
+            batch_limit = int(http_request.url.params.get("gaplimit", "10"))
+            start_idx = 0
+            if gapcontinue is not None:
+                for idx, item in enumerate(lang_pages):
+                    if item["title"] >= gapcontinue:
+                        start_idx = idx
+                        break
+                else:
+                    start_idx = len(lang_pages)
+            batch = lang_pages[start_idx : start_idx + batch_limit]
+            next_idx = start_idx + len(batch)
+            payload = {"batchcomplete": True}
+            if batch:
+                payload["query"] = {"pages": batch}
+            if next_idx < len(lang_pages):
+                payload["continue"] = {
+                    "gapcontinue": lang_pages[next_idx]["title"],
+                    "continue": "gapcontinue||",
+                }
+            return httpx.Response(200, json=payload)
+
+        en_ids = ["wikimedia:en:1001", "wikimedia:en:1002", "wikimedia:en:1003"]
+        yield ContractHarness(
+            source_name="wikimedia",
+            expected_doc_type=WikipediaDocument,
+            expected_ids=en_ids,
+            query_match="attention",
+            expected_match_ids=["wikimedia:en:1001"],
+            supports_language_filter=True,
+            expected_en_ids=en_ids,
+            expected_fr_ids=["wikimedia:fr:1002"],
+            search_term="first",
+            expected_search_ids=["wikimedia:en:1001"],
+            source_kwargs={
+                "transport": httpx.MockTransport(wikimedia_handler),
+                "min_request_interval": 0.0,
+                "page_size": 2,
+            },
+            get_fetch_count=lambda: fetch_count,
+            reset_fetch_count=reset_count,
+        )
+        return
+
     created_sources: list[MockNewsSource] = []
 
     def news_factory(**kwargs: Any) -> MockNewsSource:
@@ -466,7 +601,7 @@ def test_top_level_public_api_exports() -> None:
         "stream",
     }
     assert expected_symbols.issubset(set(korpus.__all__))
-    assert {"arxiv", "openalex"}.issubset(set(list_sources()))
+    assert {"arxiv", "openalex", "wikimedia"}.issubset(set(list_sources()))
     assert korpus.Document is Document
     assert korpus.ScientificPaperDocument is ScientificPaperDocument
     assert korpus.DataSource is DataSource
@@ -832,7 +967,12 @@ def test_contract_language_filtering_and_unsupported_ignore(
         )
     )
     if contract_source.supports_language_filter:
-        assert [doc.id for doc in fr_docs] == contract_source.expected_ids[1:2]
+        expected_fr = (
+            contract_source.expected_fr_ids
+            if contract_source.expected_fr_ids is not None
+            else contract_source.expected_ids[1:2]
+        )
+        assert [doc.id for doc in fr_docs] == expected_fr
         assert (
             list(
                 stream(
