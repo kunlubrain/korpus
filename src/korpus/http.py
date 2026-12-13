@@ -5,7 +5,8 @@ import math
 import random
 import threading
 import time
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
+from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Self
@@ -230,8 +231,12 @@ class HttpClient:
             delay = min(self.max_backoff, max(0.0, delay * factor))
         return float(delay)
 
-    def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
-        """Send an HTTP request with rate limiting, retries, and domain error wrapping."""
+    def _execute_with_retries(
+        self,
+        url: str,
+        open_response: Callable[[], tuple[httpx.Response, Callable[[Any, Any, Any], Any]]],
+    ) -> tuple[httpx.Response, Callable[[Any, Any, Any], Any]]:
+        """Execute an HTTP attempt loop with rate limiting, retries, and error wrapping."""
         total_attempts = 1 + self.max_retries
 
         for attempt in range(total_attempts):
@@ -239,7 +244,7 @@ class HttpClient:
                 self._rate_limiter.acquire()
 
             try:
-                response = self._client.request(method, url, **kwargs)
+                response, close_response = open_response()
             except httpx.TimeoutException as exc:
                 if attempt < self.max_retries:
                     self._sleep(self._compute_backoff(attempt))
@@ -269,7 +274,7 @@ class HttpClient:
             status = response.status_code
 
             if status == 404:
-                response.close()
+                close_response(None, None, None)
                 raise SourceNotFoundError(
                     f"Resource not found (HTTP 404) at {request_url}.",
                     url=request_url,
@@ -282,7 +287,7 @@ class HttpClient:
                     if status in (429, 503)
                     else None
                 )
-                response.close()
+                close_response(None, None, None)
                 if attempt < self.max_retries:
                     self._sleep(self._compute_backoff(attempt, retry_after=retry_after))
                     continue
@@ -303,7 +308,7 @@ class HttpClient:
                 )
 
             if status >= 400:
-                response.close()
+                close_response(None, None, None)
                 raise SourceFetchError(
                     f"Upstream request failed with HTTP {status} for {request_url}.",
                     url=request_url,
@@ -311,9 +316,78 @@ class HttpClient:
                     attempts=attempt + 1,
                 )
 
-            return response
+            return response, close_response
 
         raise AssertionError("Unreachable retry loop termination.")  # pragma: no cover
+
+    def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        """Send an HTTP request with rate limiting, retries, and domain error wrapping."""
+
+        def open_response() -> tuple[httpx.Response, Callable[[Any, Any, Any], Any]]:
+            response = self._client.request(method, url, **kwargs)
+            return response, lambda *_: response.close()
+
+        response, _ = self._execute_with_retries(url, open_response)
+        return response
+
+    @contextmanager
+    def stream(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
+        **kwargs: Any,
+    ) -> Iterator[httpx.Response]:
+        """Open a streaming HTTP response with rate limiting, retries, and error wrapping."""
+
+        def open_response() -> tuple[httpx.Response, Callable[[Any, Any, Any], Any]]:
+            stream_cm = self._client.stream(
+                method,
+                url,
+                params=params,
+                headers=headers,
+                **kwargs,
+            )
+            response = stream_cm.__enter__()
+            return response, stream_cm.__exit__
+
+        response, close_response = self._execute_with_retries(url, open_response)
+        try:
+            yield response
+        except BaseException as exc:
+            close_response(type(exc), exc, exc.__traceback__)
+            raise
+        else:
+            close_response(None, None, None)
+
+    def iter_lines(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        params: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
+        **kwargs: Any,
+    ) -> Iterator[str]:
+        """Stream decoded response lines lazily without buffering or disk storage."""
+        with self.stream(
+            method,
+            url,
+            params=params,
+            headers=headers,
+            **kwargs,
+        ) as response:
+            request_url = str(response.url) if response.url else url
+            try:
+                yield from response.iter_lines()
+            except httpx.HTTPError as exc:
+                raise SourceFetchError(
+                    f"HTTP error while streaming {request_url}: {exc}",
+                    url=request_url,
+                    status_code=response.status_code,
+                ) from exc
 
     def get(
         self,

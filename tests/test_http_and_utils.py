@@ -1,8 +1,9 @@
 """Unit tests for exceptions, HTTP client, rate limiting, pagination, and text helpers."""
 
 import datetime as dt
+import itertools
 import re
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from email.utils import format_datetime
 from typing import Any
 
@@ -744,3 +745,333 @@ def test_filter_documents_by_search_eager_validation() -> None:
         filter_documents_by_search(upstream(), 42)  # type: ignore[arg-type]
 
     assert consumed == 0
+
+
+class _TrackingByteStream(httpx.SyncByteStream):
+    """Test stream that records yielded chunk indices and close calls."""
+
+    def __init__(
+        self,
+        chunks: list[bytes],
+        *,
+        on_yield: list[int] | None = None,
+        on_close: list[bool] | None = None,
+        raise_after_chunk: tuple[int, Exception] | None = None,
+    ) -> None:
+        self._chunks = chunks
+        self._on_yield = on_yield
+        self._on_close = on_close
+        self._raise_after_chunk = raise_after_chunk
+        self.closed = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        for idx, chunk in enumerate(self._chunks):
+            if self._on_yield is not None:
+                self._on_yield.append(idx)
+            yield chunk
+            if self._raise_after_chunk is not None and idx == self._raise_after_chunk[0]:
+                raise self._raise_after_chunk[1]
+
+    def close(self) -> None:
+        self.closed = True
+        if self._on_close is not None:
+            self._on_close.append(True)
+
+
+def test_http_client_stream_context_manager_and_cleanup() -> None:
+    """HttpClient.stream yields an open response, sends headers/params, and closes on exit/error."""
+    seen_requests: list[httpx.Request] = []
+    yielded_chunks: list[int] = []
+    close_events: list[bool] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        if request.url.path == "/stream-ok":
+            return httpx.Response(
+                200,
+                stream=_TrackingByteStream(
+                    [b"alpha\n", b"beta\n", b"gamma\n"],
+                    on_yield=yielded_chunks,
+                    on_close=close_events,
+                ),
+            )
+        if request.url.path == "/stream-err":
+            return httpx.Response(
+                200,
+                stream=_TrackingByteStream(
+                    [b"part1\n", b"part2\n"],
+                    on_close=close_events,
+                ),
+            )
+        return httpx.Response(404)
+
+    with HttpClient(
+        base_url="https://stream.example.org",
+        user_agent="korpus-stream-test/1.0",
+        headers={"X-Client": "streaming"},
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        with client.stream(
+            "GET",
+            "/stream-ok",
+            params={"format": "jsonl"},
+            headers={"Accept": "application/x-ndjson"},
+        ) as response:
+            assert response.status_code == 200
+            assert not response.is_closed
+            assert yielded_chunks == []  # Body has not been read eagerly on enter.
+            lines_iter = response.iter_lines()
+            assert next(lines_iter) == "alpha"
+            assert yielded_chunks == [0]
+            assert close_events == []
+
+        # Exiting the context manager closes the stream without draining remaining chunks.
+        assert close_events == [True]
+        assert yielded_chunks == [0]
+
+        with (
+            pytest.raises(RuntimeError, match="consumer aborted"),
+            client.stream("POST", "/stream-err", json={"limit": 2}) as err_response,
+        ):
+            assert err_response.status_code == 200
+            raise RuntimeError("consumer aborted")
+
+        assert close_events == [True, True]
+
+    assert len(seen_requests) == 2
+    assert seen_requests[0].headers["User-Agent"] == "korpus-stream-test/1.0"
+    assert seen_requests[0].headers["X-Client"] == "streaming"
+    assert seen_requests[0].headers["Accept"] == "application/x-ndjson"
+    assert seen_requests[0].url.params["format"] == "jsonl"
+    assert seen_requests[1].method == "POST"
+
+
+def test_http_client_iter_lines_lazy_streaming_and_early_close() -> None:
+    """HttpClient.iter_lines yields lines lazily and closes the stream on early break."""
+    request_count = 0
+    yielded_chunks: list[int] = []
+    close_events: list[bool] = []
+    # Split a multi-byte UTF-8 character across chunk boundary to verify incremental decoding.
+    chunks = [
+        b'{"id": 1, "text": "caf',
+        b'\xc3\xa9"}\n{"id": 2}\n',
+        b'{"id": 3}\n{"id": 4}\n',
+        b'{"id": 5}\n',
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal request_count
+        request_count += 1
+        return httpx.Response(
+            200,
+            stream=_TrackingByteStream(
+                chunks,
+                on_yield=yielded_chunks,
+                on_close=close_events,
+            ),
+        )
+
+    with HttpClient(transport=httpx.MockTransport(handler)) as client:
+        lazy_iter = client.iter_lines("https://example.org/corpus.jsonl")
+        assert isinstance(lazy_iter, Generator)
+        assert request_count == 0  # Lazy before iteration begins.
+        assert next(lazy_iter) == '{"id": 1, "text": "café"}'
+        assert yielded_chunks == [0, 1]
+        assert close_events == []
+        lazy_iter.close()
+        assert close_events == [True]
+
+        yielded_chunks.clear()
+        close_events.clear()
+        request_count = 0
+        collected: list[str] = []
+        for line in client.iter_lines("https://example.org/corpus.jsonl"):
+            collected.append(line)
+            if len(collected) == 2:
+                break
+
+        assert collected == ['{"id": 1, "text": "café"}', '{"id": 2}']
+        assert request_count == 1
+        assert yielded_chunks == [0, 1]  # Later chunks (2, 3) were never fetched/buffered.
+        assert close_events == [True]  # Stream closed immediately upon break.
+
+        # Test islice(limit=2) and full exhaustion as well.
+        yielded_chunks.clear()
+        close_events.clear()
+        limited = list(
+            itertools.islice(client.iter_lines("https://example.org/corpus.jsonl"), 2)
+        )
+        assert limited == ['{"id": 1, "text": "café"}', '{"id": 2}']
+        assert yielded_chunks == [0, 1]
+        assert close_events == [True]
+
+        yielded_chunks.clear()
+        close_events.clear()
+        full = list(client.iter_lines("https://example.org/corpus.jsonl"))
+        assert len(full) == 5
+        assert yielded_chunks == [0, 1, 2, 3]
+        assert close_events == [True]
+
+
+def test_http_client_streaming_rate_limiter_retries_and_error_translation() -> None:
+    """Streaming requests honor RateLimiter, Retry-After, backoff, and domain errors."""
+    current_time = 10.0
+    recorded_sleeps: list[float] = []
+    stream_closes: list[bool] = []
+    attempts = 0
+
+    def fake_clock() -> float:
+        return current_time
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal current_time
+        recorded_sleeps.append(seconds)
+        current_time += seconds
+
+    limiter = RateLimiter(requests_per_second=2.0, clock=fake_clock, sleep=fake_sleep)
+
+    def retry_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "1.25"},
+                stream=_TrackingByteStream([b"rate limited"], on_close=stream_closes),
+            )
+        if attempts == 2:
+            return httpx.Response(
+                503,
+                stream=_TrackingByteStream([b"unavailable"], on_close=stream_closes),
+            )
+        return httpx.Response(
+            200,
+            stream=_TrackingByteStream([b"line-1\n", b"line-2\n"], on_close=stream_closes),
+        )
+
+    with HttpClient(
+        max_retries=3,
+        backoff_factor=0.5,
+        max_backoff=10.0,
+        rate_limiter=limiter,
+        transport=httpx.MockTransport(retry_handler),
+        sleep=fake_sleep,
+    ) as client:
+        lines = list(client.iter_lines("https://example.org/stream"))
+
+    assert lines == ["line-1", "line-2"]
+    assert attempts == 3
+    # Attempt 1 (t=10.0): 429 Retry-After=1.25 -> sleep 1.25 -> t=11.25.
+    # Attempt 2 (t=11.25 >= 10.5): no limiter wait; 503 -> backoff 0.5 * 2^1 = 1.0 -> t=12.25.
+    # Attempt 3 (t=12.25 >= 11.75): no limiter wait; 200 OK.
+    assert recorded_sleeps == [pytest.approx(1.25), pytest.approx(1.0)]
+    # All 3 responses (two failed retryables + final success) were closed cleanly.
+    assert stream_closes == [True, True, True]
+
+    # Verify consecutive streaming calls are paced by RateLimiter when requests succeed immediately.
+    paced_sleeps: list[float] = []
+    paced_time = 0.0
+
+    def paced_clock() -> float:
+        return paced_time
+
+    def paced_sleep(seconds: float) -> None:
+        nonlocal paced_time
+        paced_sleeps.append(seconds)
+        paced_time += seconds
+
+    with HttpClient(
+        rate_limiter=RateLimiter(requests_per_second=1.0, clock=paced_clock, sleep=paced_sleep),
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, text="a\n")),
+        sleep=paced_sleep,
+    ) as client:
+        assert list(client.iter_lines("https://example.org/one")) == ["a"]
+        assert list(client.iter_lines("https://example.org/two")) == ["a"]
+
+    assert paced_sleeps == [pytest.approx(1.0)]
+
+
+def test_http_client_streaming_errors_and_mid_stream_failures() -> None:
+    """Streaming translates 404, exhausted 429/5xx/timeouts, 4xx, and mid-stream errors."""
+    error_sleeps: list[float] = []
+    closed_streams: list[bool] = []
+    timeout_attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal timeout_attempts
+        if request.url.path == "/404":
+            return httpx.Response(
+                404,
+                stream=_TrackingByteStream([b"missing"], on_close=closed_streams),
+            )
+        if request.url.path == "/403":
+            return httpx.Response(
+                403,
+                stream=_TrackingByteStream([b"forbidden"], on_close=closed_streams),
+            )
+        if request.url.path == "/429":
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "2"},
+                stream=_TrackingByteStream([b"limited"], on_close=closed_streams),
+            )
+        if request.url.path == "/503":
+            return httpx.Response(
+                503,
+                stream=_TrackingByteStream([b"down"], on_close=closed_streams),
+            )
+        if request.url.path == "/timeout":
+            timeout_attempts += 1
+            if timeout_attempts == 1:
+                raise httpx.ReadTimeout("timed out", request=request)
+            return httpx.Response(200, text="recovered\n")
+        if request.url.path == "/mid-error":
+            return httpx.Response(
+                200,
+                stream=_TrackingByteStream(
+                    [b"first\n", b"second\n"],
+                    on_close=closed_streams,
+                    raise_after_chunk=(0, httpx.ReadError("connection dropped", request=request)),
+                ),
+            )
+        return httpx.Response(200)
+
+    with HttpClient(
+        base_url="https://example.org",
+        max_retries=1,
+        backoff_factor=0.25,
+        transport=httpx.MockTransport(handler),
+        sleep=error_sleeps.append,
+    ) as client:
+        with pytest.raises(SourceNotFoundError) as not_found_exc:
+            list(client.iter_lines("/404"))
+        assert not_found_exc.value.status_code == 404
+
+        with pytest.raises(SourceFetchError) as forbidden_exc, client.stream("GET", "/403"):
+            pass  # pragma: no cover
+        assert forbidden_exc.value.status_code == 403
+        assert forbidden_exc.value.attempts == 1
+
+        with pytest.raises(RateLimitError) as rate_exc:
+            list(client.iter_lines("/429"))
+        assert rate_exc.value.status_code == 429
+        assert rate_exc.value.attempts == 2
+        assert rate_exc.value.retry_after == 2.0
+
+        with pytest.raises(SourceFetchError) as server_exc:
+            list(client.iter_lines("/503"))
+        assert server_exc.value.status_code == 503
+        assert server_exc.value.attempts == 2
+
+        assert list(client.iter_lines("/timeout")) == ["recovered"]
+        assert timeout_attempts == 2
+
+        mid_iter = client.iter_lines("/mid-error")
+        assert next(mid_iter) == "first"
+        with pytest.raises(SourceFetchError, match="while streaming") as mid_exc:
+            next(mid_iter)
+        assert mid_exc.value.status_code == 200
+
+    # 1 (404) + 1 (403) + 2 (429) + 2 (503) + 1 (mid-error) = 7 tracked streams closed.
+    assert len(closed_streams) == 7
+    assert error_sleeps == [2.0, 0.25, 0.25]
