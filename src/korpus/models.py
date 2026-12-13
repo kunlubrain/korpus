@@ -40,4 +40,21 @@ class ScientificPaperDocument(Document):
     doi: str | None = None
 
 
-__all__ = ["Document", "ScientificPaperDocument"]
+class WikipediaDocument(Document):
+    """Document model for Wikipedia articles with page and revision metadata."""
+
+    language: str | None = None
+    page_id: int | None = None
+    revision_id: int | None = None
+
+
+class BookDocument(Document):
+    """Document model for books and publications with bibliographic metadata."""
+
+    language: str | None = None
+    isbn: str | None = None
+    publisher: str | None = None
+    dataset: str | None = None
+
+
+__all__ = ["BookDocument", "Document", "ScientificPaperDocument", "WikipediaDocument"]

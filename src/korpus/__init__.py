@@ -10,7 +10,12 @@ from korpus.exceptions import (
     SourceNotFoundError,
 )
 from korpus.http import HttpClient, RateLimiter
-from korpus.models import Document, ScientificPaperDocument
+from korpus.models import (
+    BookDocument,
+    Document,
+    ScientificPaperDocument,
+    WikipediaDocument,
+)
 from korpus.pagination import paginate_cursor, paginate_offset
 from korpus.registry import (
     SourceRegistry,
@@ -38,6 +43,7 @@ except PackageNotFoundError:  # pragma: no cover - fallback when not installed
 
 __all__ = [
     "ArxivSource",
+    "BookDocument",
     "DataSource",
     "Document",
     "HttpClient",
@@ -51,6 +57,7 @@ __all__ = [
     "SourceRegistry",
     "TextContent",
     "UnknownSourceError",
+    "WikipediaDocument",
     "__version__",
     "default_registry",
     "filter_documents_by_search",

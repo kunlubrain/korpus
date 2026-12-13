@@ -5,12 +5,25 @@ import datetime as dt
 import pytest
 from pydantic import ValidationError
 
-from korpus import Document, ScientificPaperDocument
+import korpus
+import korpus.models as korpus_models
+from korpus import (
+    BookDocument,
+    Document,
+    ScientificPaperDocument,
+    WikipediaDocument,
+)
+from korpus.models import (
+    BookDocument as ModelsBookDocument,
+)
 from korpus.models import (
     Document as ModelsDocument,
 )
 from korpus.models import (
     ScientificPaperDocument as ModelsScientificPaperDocument,
+)
+from korpus.models import (
+    WikipediaDocument as ModelsWikipediaDocument,
 )
 
 
@@ -18,6 +31,14 @@ def test_top_level_exports_match_models_module() -> None:
     """Top-level korpus exports reference the canonical model classes."""
     assert Document is ModelsDocument
     assert ScientificPaperDocument is ModelsScientificPaperDocument
+    assert WikipediaDocument is ModelsWikipediaDocument
+    assert BookDocument is ModelsBookDocument
+    assert {"Document", "ScientificPaperDocument", "WikipediaDocument", "BookDocument"}.issubset(
+        set(korpus_models.__all__)
+    )
+    assert {"Document", "ScientificPaperDocument", "WikipediaDocument", "BookDocument"}.issubset(
+        set(korpus.__all__)
+    )
 
 
 def test_document_minimal_defaults() -> None:
@@ -295,3 +316,167 @@ def test_document_json_round_trip() -> None:
     assert restored.authors == ["Alice Researcher", "Bob Scientist"]
     assert restored.doi == "10.1234/example"
     assert restored.extra == {"cited_by_count": 5}
+
+
+def test_wikipedia_document_defaults_and_optional_fields() -> None:
+    """WikipediaDocument extends Document with Wikipedia metadata and clean defaults."""
+    minimal = WikipediaDocument(id="wiki:1", title="Python (programming language)")
+
+    assert isinstance(minimal, Document)
+    assert minimal.language is None
+    assert minimal.page_id is None
+    assert minimal.revision_id is None
+    assert minimal.authors == []
+    assert minimal.extra == {}
+    assert minimal.body is None
+    assert minimal.pages is None
+
+    article = WikipediaDocument(
+        id="wiki:23862",
+        title="Python (programming language)",
+        date=dt.datetime(2026, 1, 15, 12, 30, tzinfo=dt.UTC),
+        body="Python is a high-level programming language.",
+        url="https://en.wikipedia.org/wiki/Python_(programming_language)",
+        source_id="23862",
+        language="en",
+        page_id=23862,
+        revision_id=123456789,
+        extra={"namespace": 0},
+    )
+
+    assert isinstance(article, Document)
+    assert article.language == "en"
+    assert article.page_id == 23862
+    assert article.revision_id == 123456789
+    assert article.body == "Python is a high-level programming language."
+    assert article.extra == {"namespace": 0}
+
+
+def test_wikipedia_document_validation_and_isolation() -> None:
+    """WikipediaDocument isolates defaults and enforces validation on init and assignment."""
+    first = WikipediaDocument(id="wiki:1", title="First Article")
+    second = WikipediaDocument(id="wiki:2", title="Second Article")
+    first.authors.append("Editor One")
+    assert second.authors == []
+
+    with pytest.raises(ValidationError):
+        WikipediaDocument(
+            id="wiki:bad-id",
+            title="Bad Page ID",
+            page_id="not-an-int",  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(ValidationError):
+        first.language = 123  # type: ignore[assignment]
+
+    with pytest.raises(ValidationError):
+        first.revision_id = "bad-rev"  # type: ignore[assignment]
+
+    with pytest.raises(ValidationError, match="mutually exclusive"):
+        WikipediaDocument(
+            id="wiki:conflict",
+            title="Conflicting Article",
+            body="Article text",
+            pages=["Section 1"],
+        )
+
+    paged = WikipediaDocument(id="wiki:paged", title="Paged Article", pages=["Page 1"])
+    with pytest.raises(ValidationError, match="mutually exclusive"):
+        paged.body = "Article text"
+
+
+def test_book_document_defaults_and_optional_fields() -> None:
+    """BookDocument extends Document with book metadata and clean defaults."""
+    minimal = BookDocument(id="book:1", title="Untitled Book")
+
+    assert isinstance(minimal, Document)
+    assert minimal.language is None
+    assert minimal.isbn is None
+    assert minimal.publisher is None
+    assert minimal.dataset is None
+    assert minimal.authors == []
+    assert minimal.extra == {}
+    assert minimal.body is None
+    assert minimal.pages is None
+
+    book = BookDocument(
+        id="book:k-and-r",
+        title="The C Programming Language",
+        date=dt.date(1988, 3, 22),
+        pages=["Preface", "Chapter 1: A Tutorial Introduction"],
+        url="https://example.org/books/k-and-r",
+        source_id="k-and-r-2ed",
+        authors=["Brian W. Kernighan", "Dennis M. Ritchie"],
+        language="en",
+        isbn="978-0-13-110362-7",
+        publisher="Prentice Hall",
+        dataset="HuggingFaceFW/finepdfs",
+        extra={"edition": 2},
+    )
+
+    assert isinstance(book, Document)
+    assert book.language == "en"
+    assert book.isbn == "978-0-13-110362-7"
+    assert book.publisher == "Prentice Hall"
+    assert book.dataset == "HuggingFaceFW/finepdfs"
+    assert book.authors == ["Brian W. Kernighan", "Dennis M. Ritchie"]
+    assert book.pages == ["Preface", "Chapter 1: A Tutorial Introduction"]
+    assert book.extra == {"edition": 2}
+
+
+def test_book_document_validation_and_isolation() -> None:
+    """BookDocument isolates defaults and enforces validation on init and assignment."""
+    first = BookDocument(id="book:1", title="First Book")
+    second = BookDocument(id="book:2", title="Second Book")
+    first.authors.append("Author One")
+    assert second.authors == []
+
+    with pytest.raises(ValidationError):
+        BookDocument(
+            id="book:bad-isbn",
+            title="Bad ISBN",
+            isbn=1234567890,  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(ValidationError):
+        first.publisher = 42  # type: ignore[assignment]
+
+    with pytest.raises(ValidationError):
+        first.dataset = ["finepdfs"]  # type: ignore[assignment]
+
+    with pytest.raises(ValidationError, match="mutually exclusive"):
+        BookDocument(
+            id="book:conflict",
+            title="Conflicting Book",
+            body="Full text",
+            pages=["Page 1"],
+        )
+
+    body_book = BookDocument(id="book:body", title="Body Book", body="Full text")
+    with pytest.raises(ValidationError, match="mutually exclusive"):
+        body_book.pages = ["Page 1"]
+
+
+def test_wikipedia_and_book_json_round_trip() -> None:
+    """WikipediaDocument and BookDocument serialize and deserialize cleanly."""
+    wiki = WikipediaDocument(
+        id="wiki:42",
+        title="Answer",
+        body="42",
+        language="en",
+        page_id=42,
+        revision_id=100,
+    )
+    assert WikipediaDocument.model_validate_json(wiki.model_dump_json()) == wiki
+
+    book = BookDocument(
+        id="book:42",
+        title="Sample Book",
+        pages=["Page 1", "Page 2"],
+        authors=["Alice Author"],
+        language="en",
+        isbn="978-0-00-000000-0",
+        publisher="Public Domain Press",
+        dataset="common-corpus",
+    )
+    assert BookDocument.model_validate_json(book.model_dump_json()) == book
