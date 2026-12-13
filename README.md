@@ -1,6 +1,6 @@
 # korpus
 
-A Python corpus library for streaming documents from heterogeneous data sources (such as arXiv and OpenAlex) behind one uniform, typed interface.
+A Python corpus library for streaming documents from heterogeneous data sources (such as arXiv, OpenAlex, Wikimedia, and HuggingFace) behind one uniform, typed interface.
 
 ## Installation
 
@@ -24,7 +24,7 @@ Discover registered sources and stream documents directly from the top-level `ko
 import korpus
 
 # List built-in and custom registered sources
-print(korpus.list_sources())  # ['arxiv', 'openalex']
+print(korpus.list_sources())  # ['arxiv', 'huggingface', 'openalex', 'wikimedia']
 
 # Stream using the unified parameters across any registered source
 for doc in korpus.stream(
@@ -47,7 +47,7 @@ Every `DataSource.stream(...)` and `korpus.stream(...)` call accepts the same co
 | --- | --- | --- | --- |
 | `paged` | `bool` | `False` | `False` populates `doc.body` (`pages=None`); `True` populates `doc.pages` (`body=None`). |
 | `since` | `str \| datetime.date \| None` | `None` | Inclusive lower-bound `YYYY-MM-DD` date. Sources without date filtering validate `since` and return an empty stream (`[]`). |
-| `language` | `str \| None` | `None` | ISO language code (e.g. `"en"`, normalized to lowercase). Filters natively where supported (`openalex`), or is validated and ignored (returning all documents) where unsupported (`arxiv`). |
+| `language` | `str \| None` | `None` | ISO language code (e.g. `"en"`, normalized to lowercase). Filters natively where supported (`openalex`, `wikimedia`, `huggingface`), or is validated and ignored (returning all documents) where unsupported (`arxiv`). |
 | `limit` | `int \| None` | `None` | Maximum number of documents to yield (after any client-side filtering). `None` yields all available documents; `0` yields nothing without fetching upstream records. |
 | `search` | `str \| None` | `None` | Search query string (e.g. `"thalamus memory"`). Uses native source search when available, or falls back to case-insensitive `re.search` over `body` (`paged=False`) and `pages` (`paged=True`). |
 | `include_authors` | `bool` | `False` | When `False`, leaves `doc.authors == []`. When `True`, populates `doc.authors` if available from the source, or leaves `[]` when unavailable. |
@@ -146,9 +146,105 @@ with korpus.get_source("openalex", mailto="you@example.org") as openalex:
         print(doc.id, doc.authors, doc.pages)
 ```
 
+### Streaming Wikimedia (`wikimedia`)
+
+`WikimediaSource` (`"wikimedia"`) streams Wikipedia articles lazily from the MediaWiki Action API (`https://{language}.wikipedia.org/w/api.php`) using `continue` cursor pagination without downloading database dumps or writing files to disk.
+
+- **Supported `content_type`**: `"wikipedia"` (default).
+- **Query behavior**: Passing `query` uses MediaWiki `generator=search`; omitting `query` streams articles sequentially via `generator=allpages`.
+- **Rate-limit courtesy & retries**: Built-in polite throttling defaults to `min_request_interval=0.5` seconds between requests (configurable via `min_request_interval`, `requests_per_second`, or a `korpus.RateLimiter`) along with exponential backoff (`max_retries=3`, `backoff_factor=0.5`, `max_backoff=60.0`, `jitter=0.0`, honoring `Retry-After` headers on HTTP 429/5xx) and a descriptive `user_agent`.
+
+```python
+import korpus
+
+# Unpaged search with polite rate-limit courtesy options
+for doc in korpus.stream(
+    "wikimedia",
+    query="Thalamus",
+    language="en",
+    limit=2,
+    include_authors=True,
+    source_kwargs={
+        "min_request_interval": 0.5,  # or requests_per_second=2.0
+        "max_retries": 3,
+        "backoff_factor": 0.5,
+        "user_agent": "my-research-app/0.1 (mailto:you@example.org)",
+    },
+):
+    print(doc.id, doc.title, doc.page_id, doc.revision_id, doc.authors)
+    print(doc.body)
+
+# Paged mode (paged=True): doc.pages is populated, doc.body is None
+with korpus.get_source("wikimedia", requests_per_second=1.0) as wiki:
+    for doc in wiki.stream(paged=True, language="fr", limit=2):
+        print(doc.id, doc.title, doc.pages)
+```
+
+### Streaming HuggingFace (`huggingface`)
+
+`HuggingFaceSource` (`"huggingface"`) streams public corpora lazily via the HuggingFace Datasets Server HTTP API (`https://datasets-server.huggingface.co` `/splits`, `/rows`, and `/search`) using offset pagination with zero local disk downloads or caches.
+
+- **Supported `content_type` values**:
+  - `"wikipedia"` (default): streams `wikimedia/wikipedia` (default `wikipedia_snapshot="20231101"`, e.g. `20231101.en`) and yields `WikipediaDocument`.
+  - `"books"`: streams curated book/PDF collections via `collection` (`"finepdfs"` for `HuggingFaceFW/finepdfs`, or `"common_corpus"` for `PleIAs/common_corpus`) and yields `BookDocument`.
+  - Custom `dataset="..."`: stream any public HuggingFace dataset (with optional `config`, `split`, and `content_type=None`), yielding `Document`.
+- **Rate-limit courtesy**: Defaults to `min_request_interval=0.2` seconds (`max_retries=3`, `backoff_factor=0.5`, `max_backoff=60.0`, `jitter=0.0`), customizable via `min_request_interval`, `requests_per_second`, or `rate_limiter`.
+
+```python
+import korpus
+
+# Stream Wikipedia articles from HuggingFace
+for doc in korpus.stream(
+    "huggingface",
+    content_type="wikipedia",
+    language="en",
+    limit=2,
+):
+    print(doc.id, doc.title, doc.url)
+    print(doc.body)
+
+# Stream 1 book in paged mode from HuggingFaceFW/finepdfs and inspect its first 2 pages
+for book in korpus.stream(
+    "huggingface",
+    content_type="books",
+    collection="finepdfs",
+    language="en",
+    paged=True,
+    limit=1,
+):
+    print(book.id, book.title, book.dataset)
+    for page in (book.pages or [])[:2]:
+        print(page)
+
+# Search PleIAs/common_corpus
+for book in korpus.stream(
+    "huggingface",
+    "ethics",
+    content_type="books",
+    collection="common_corpus",
+    paged=True,
+    limit=1,
+):
+    print(book.id, book.title, book.publisher, book.pages)
+```
+
+## Runnable Examples
+
+Two standalone scripts in `examples/` demonstrate streaming tiny samples with zero disk downloads:
+
+```bash
+# Stream and print 2 Wikipedia articles (supports --source wikimedia|huggingface, --query, --language, --limit, --paged)
+poetry run python examples/read_wikipedia.py
+poetry run python examples/read_wikipedia.py --source huggingface --language en --limit 2
+
+# Stream 1 book/PDF in paged mode and print only the first 2 pages (supports --collection finepdfs|common_corpus, --language, --query, --max-pages)
+poetry run python examples/read_book_pages.py
+poetry run python examples/read_book_pages.py --collection common_corpus --language en --max-pages 2
+```
+
 ## Document Schema Reference
 
-All sources yield Pydantic v2 `korpus.Document` instances (or domain-specific subclasses such as `korpus.ScientificPaperDocument`).
+All sources yield Pydantic v2 `korpus.Document` instances (or domain-specific subclasses such as `korpus.ScientificPaperDocument`, `korpus.WikipediaDocument`, and `korpus.BookDocument`).
 
 ### Common `Document` Fields
 
@@ -173,13 +269,32 @@ All sources yield Pydantic v2 `korpus.Document` instances (or domain-specific su
 - Metadata-only records (no text available): both `body` and `pages` are `None`.
 - Passing or assigning both `body` and `pages` as non-`None` raises a `ValueError`.
 
-### Domain-Specific Subclasses (`ScientificPaperDocument`)
+### Domain-Specific Subclasses (`ScientificPaperDocument`, `WikipediaDocument`, `BookDocument`)
 
-Built-in academic connectors (`arxiv` and `openalex`) yield `ScientificPaperDocument`, which extends `Document` with:
+Built-in connectors yield typed `Document` subclasses where applicable:
+
+- `ScientificPaperDocument` (`arxiv`, `openalex`):
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `doi` | `str \| None` | `None` | Normalized Digital Object Identifier (DOI), when available. |
+
+- `WikipediaDocument` (`wikimedia`, `huggingface` with `content_type="wikipedia"`):
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `language` | `str \| None` | `None` | Normalized Wikipedia language edition code (e.g. `"en"`). |
+| `page_id` | `int \| None` | `None` | Numeric MediaWiki page ID, when available. |
+| `revision_id` | `int \| None` | `None` | Numeric revision ID, when available. |
+
+- `BookDocument` (`huggingface` with `content_type="books"`):
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `language` | `str \| None` | `None` | Document or collection language code, when available. |
+| `isbn` | `str \| None` | `None` | ISBN identifier, when available. |
+| `publisher` | `str \| None` | `None` | Publisher or imprint name, when available. |
+| `dataset` | `str \| None` | `None` | Upstream dataset name (e.g. `"HuggingFaceFW/finepdfs"` or `"PleIAs/common_corpus"`). |
 
 Custom sources can either yield `Document` directly with metadata in `extra` or define their own `Document` subclass for typed domain fields.
 
@@ -276,7 +391,7 @@ class NewsSource(korpus.DataSource):
 Once registered, the custom source works seamlessly through the exact same top-level API:
 
 ```python
-print(korpus.list_sources())  # ['arxiv', 'news', 'openalex']
+print(korpus.list_sources())  # ['arxiv', 'huggingface', 'news', 'openalex', 'wikimedia']
 
 for article in korpus.stream(
     "news",
