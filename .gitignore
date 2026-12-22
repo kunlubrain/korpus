@@ -223,4 +223,6 @@ __marimo__/
 .streamlit/secrets.toml
 
 .local
+.gemini/
+.DS_Store
 work.sh
