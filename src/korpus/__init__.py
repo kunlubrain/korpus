@@ -13,6 +13,7 @@ from korpus.http import HttpClient, RateLimiter
 from korpus.models import (
     BookDocument,
     Document,
+    GitHubDocument,
     ScientificPaperDocument,
     WikipediaDocument,
 )
@@ -26,7 +27,13 @@ from korpus.registry import (
     register_source,
     stream,
 )
-from korpus.sources import ArxivSource, HuggingFaceSource, OpenAlexSource, WikimediaSource
+from korpus.sources import (
+    ArxivSource,
+    GitHubSource,
+    HuggingFaceSource,
+    OpenAlexSource,
+    WikimediaSource,
+)
 from korpus.text import (
     TextContent,
     filter_documents_by_search,
@@ -46,6 +53,8 @@ __all__ = [
     "BookDocument",
     "DataSource",
     "Document",
+    "GitHubDocument",
+    "GitHubSource",
     "HttpClient",
     "HuggingFaceSource",
     "KorpusError",

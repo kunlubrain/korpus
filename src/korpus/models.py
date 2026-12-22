@@ -57,4 +57,25 @@ class BookDocument(Document):
     dataset: str | None = None
 
 
-__all__ = ["BookDocument", "Document", "ScientificPaperDocument", "WikipediaDocument"]
+class GitHubDocument(Document):
+    """Document model for GitHub repositories with star and enrichment metadata."""
+
+    repo_id: int | None = None
+    description: str | None = None
+    stargazers_count: int = 0
+    forks_count: int = 0
+    language: str | None = None
+    topics: list[str] = Field(default_factory=list)
+    default_branch: str | None = None
+    pushed_at: dt.date | dt.datetime | None = None
+    updated_at: dt.date | dt.datetime | None = None
+    image_urls: list[str] = Field(default_factory=list)
+
+
+__all__ = [
+    "BookDocument",
+    "Document",
+    "GitHubDocument",
+    "ScientificPaperDocument",
+    "WikipediaDocument",
+]

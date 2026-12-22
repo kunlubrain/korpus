@@ -19,6 +19,8 @@ from korpus import (
     BookDocument,
     DataSource,
     Document,
+    GitHubDocument,
+    GitHubSource,
     HuggingFaceSource,
     OpenAlexSource,
     ScientificPaperDocument,
@@ -871,6 +873,8 @@ def test_top_level_public_api_exports() -> None:
         "BookDocument",
         "DataSource",
         "Document",
+        "GitHubDocument",
+        "GitHubSource",
         "HuggingFaceSource",
         "OpenAlexSource",
         "ScientificPaperDocument",
@@ -882,22 +886,25 @@ def test_top_level_public_api_exports() -> None:
         "stream",
     }
     assert expected_symbols.issubset(set(korpus.__all__))
-    assert list_sources() == ["arxiv", "huggingface", "openalex", "wikimedia"]
-    assert korpus.list_sources() == ["arxiv", "huggingface", "openalex", "wikimedia"]
+    assert list_sources() == ["arxiv", "github", "huggingface", "openalex", "wikimedia"]
+    assert korpus.list_sources() == ["arxiv", "github", "huggingface", "openalex", "wikimedia"]
 
     expected_sources = {
         "ArxivSource",
+        "GitHubSource",
         "HuggingFaceSource",
         "OpenAlexSource",
         "WikimediaSource",
     }
     assert expected_sources.issubset(set(korpus.sources.__all__))
     assert korpus.ArxivSource is ArxivSource is korpus.sources.ArxivSource
+    assert korpus.GitHubSource is GitHubSource is korpus.sources.GitHubSource
     assert korpus.HuggingFaceSource is HuggingFaceSource is korpus.sources.HuggingFaceSource
     assert korpus.OpenAlexSource is OpenAlexSource is korpus.sources.OpenAlexSource
     assert korpus.WikimediaSource is WikimediaSource is korpus.sources.WikimediaSource
     assert korpus.BookDocument is BookDocument
     assert korpus.Document is Document
+    assert korpus.GitHubDocument is GitHubDocument
     assert korpus.ScientificPaperDocument is ScientificPaperDocument
     assert korpus.WikipediaDocument is WikipediaDocument
     assert korpus.DataSource is DataSource

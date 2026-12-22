@@ -12,14 +12,17 @@ def test_package_import_and_version() -> None:
 
 def test_default_sources_registered_and_exported() -> None:
     """Verify built-in sources and document models are registered and exported on import."""
-    assert korpus.list_sources() == ["arxiv", "huggingface", "openalex", "wikimedia"]
+    assert korpus.list_sources() == ["arxiv", "github", "huggingface", "openalex", "wikimedia"]
     assert set(korpus.sources.__all__) >= {
         "ArxivSource",
+        "GitHubSource",
         "HuggingFaceSource",
         "OpenAlexSource",
         "WikimediaSource",
     }
+    assert korpus.GitHubSource is korpus.sources.GitHubSource
     assert korpus.WikimediaSource is korpus.sources.WikimediaSource
     assert korpus.HuggingFaceSource is korpus.sources.HuggingFaceSource
+    assert hasattr(korpus, "GitHubDocument")
     assert hasattr(korpus, "WikipediaDocument")
     assert hasattr(korpus, "BookDocument")
