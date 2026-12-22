@@ -1,6 +1,6 @@
 # korpus
 
-A Python corpus library for streaming documents from heterogeneous data sources (such as arXiv, OpenAlex, Wikimedia, and HuggingFace) behind one uniform, typed interface.
+A Python corpus library for streaming documents from heterogeneous data sources (such as arXiv, OpenAlex, Wikimedia, HuggingFace, and GitHub) behind one uniform, typed interface.
 
 ## Installation
 
@@ -24,7 +24,7 @@ Discover registered sources and stream documents directly from the top-level `ko
 import korpus
 
 # List built-in and custom registered sources
-print(korpus.list_sources())  # ['arxiv', 'huggingface', 'openalex', 'wikimedia']
+print(korpus.list_sources())  # ['arxiv', 'github', 'huggingface', 'openalex', 'wikimedia']
 
 # Stream using the unified parameters across any registered source
 for doc in korpus.stream(
@@ -228,9 +228,41 @@ for book in korpus.stream(
     print(book.id, book.title, book.publisher, book.pages)
 ```
 
+### Streaming GitHub (`github`)
+
+`GitHubSource` (`"github"`) streams public GitHub repositories via GitHub's REST API without requiring authentication by default (an optional `GITHUB_TOKEN` environment variable or `token=` parameter increases rate limits).
+
+- **Keyword search ranked by stars**: Searches `GET /search/repositories` with `sort=stars` and `order=desc` (up to `100` results per request, default `30`).
+- **Recency & language filters**: Supports `created_within_days` (e.g. `30`), `since` (`YYYY-MM-DD`), and `language` (e.g. `"python"`).
+- **Direct lookup by numeric ID**: Pass `repo_id=<int>` to `stream(...)` or call `source.get_by_id(<int>)` to fetch current star count and metadata by numeric repository ID.
+- **Optional README & diagram image extraction**: Set `include_readme=True` to populate `body`/`pages` from the raw README and extract non-badge diagram/screenshot URLs into `doc.image_urls`.
+
+```python
+import korpus
+
+# Search repositories ranked by total stars (created within the last 30 days)
+for repo in korpus.stream(
+    "github",
+    "AI agent",
+    created_within_days=30,
+    language="python",
+    limit=5,
+    include_readme=True,
+    include_authors=True,
+):
+    print(repo.id, repo.stargazers_count, repo.url)
+    print(repo.image_urls)
+    print(repo.body)
+
+# Direct lookup by numeric GitHub repository ID
+with korpus.get_source("github") as gh:
+    repo = gh.get_by_id(552661142, include_readme=True)
+    print(repo.id, repo.stargazers_count, repo.image_urls)
+```
+
 ## Runnable Examples
 
-Two standalone scripts in `examples/` demonstrate streaming tiny samples with zero disk downloads:
+Standalone scripts in `examples/` demonstrate streaming tiny samples with zero disk downloads:
 
 ```bash
 # Stream and print 2 Wikipedia articles (supports --source wikimedia|huggingface, --query, --language, --limit, --paged)
@@ -240,6 +272,10 @@ poetry run python examples/read_wikipedia.py --source huggingface --language en 
 # Stream 1 book/PDF in paged mode and print only the first 2 pages (supports --collection finepdfs|common_corpus, --language, --query, --max-pages)
 poetry run python examples/read_book_pages.py
 poetry run python examples/read_book_pages.py --collection common_corpus --language en --max-pages 2
+
+# Stream top GitHub repositories by stars (supports --query, --created-within-days, --language, --repo-id, --limit, --include-readme)
+poetry run python examples/read_github.py
+poetry run python examples/read_github.py --query "AI agent" --created-within-days 30 --limit 3 --include-readme
 ```
 
 ## Document Schema Reference
@@ -269,7 +305,7 @@ All sources yield Pydantic v2 `korpus.Document` instances (or domain-specific su
 - Metadata-only records (no text available): both `body` and `pages` are `None`.
 - Passing or assigning both `body` and `pages` as non-`None` raises a `ValueError`.
 
-### Domain-Specific Subclasses (`ScientificPaperDocument`, `WikipediaDocument`, `BookDocument`)
+### Domain-Specific Subclasses (`ScientificPaperDocument`, `WikipediaDocument`, `BookDocument`, `GitHubDocument`)
 
 Built-in connectors yield typed `Document` subclasses where applicable:
 
@@ -295,6 +331,19 @@ Built-in connectors yield typed `Document` subclasses where applicable:
 | `isbn` | `str \| None` | `None` | ISBN identifier, when available. |
 | `publisher` | `str \| None` | `None` | Publisher or imprint name, when available. |
 | `dataset` | `str \| None` | `None` | Upstream dataset name (e.g. `"HuggingFaceFW/finepdfs"` or `"PleIAs/common_corpus"`). |
+
+- `GitHubDocument` (`github`):
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `repo_id` | `int \| None` | `None` | Numeric GitHub repository ID. |
+| `description` | `str \| None` | `None` | Repository description, when available. |
+| `stargazers_count` | `int` | `0` | Total GitHub stars. |
+| `forks_count` | `int` | `0` | Total repository forks. |
+| `language` | `str \| None` | `None` | Primary repository programming language. |
+| `topics` | `list[str]` | `[]` | Repository topic tags. |
+| `default_branch` | `str \| None` | `None` | Default branch name (e.g. `"main"`). |
+| `image_urls` | `list[str]` | `[]` | Non-badge diagram/screenshot URLs extracted when `include_readme=True`. |
 
 Custom sources can either yield `Document` directly with metadata in `extra` or define their own `Document` subclass for typed domain fields.
 
